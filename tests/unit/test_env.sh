@@ -263,6 +263,88 @@ mapfile -t parsed < <(carranca_env_parse_file "$ENV_EDGE")
 assert_eq "parse_file edge: empty value" "EMPTY=" "${parsed[0]}"
 assert_eq "parse_file edge: value with equals" "HAS_EQUALS=key=val=ue" "${parsed[1]}"
 
+# --- carranca_env_build_flags_array: safe array element preservation ---
+
+ENV_INJECT_FILE="$TMPDIR/.env.inject"
+cat > "$ENV_INJECT_FILE" <<'EOF'
+SPACE_VAR="hello world"
+GLOB_VAR="*.txt"
+INJECT_VAR="x --privileged -v /:/host"
+EOF
+
+# Create a matching .txt file to verify globbing does NOT expand array elements
+touch "$TMPDIR/should_not_glob.txt"
+
+CONFIG_ARR="$TMPDIR/env_array.yml"
+cat > "$CONFIG_ARR" <<EOF
+agents:
+  - name: test
+    command: test
+environment:
+  env_file: $ENV_INJECT_FILE
+EOF
+
+CARRANCA_CONFIG_FILE="$CONFIG_ARR"
+carranca_env_build_flags_array "$CONFIG_ARR"
+
+assert_eq "build_flags_array: 6 elements for 3 vars" "6" "${#CARRANCA_ENV_FLAGS_ARR[@]}"
+assert_eq "build_flags_array: configured count is 3" "3" "$(( ${#CARRANCA_ENV_FLAGS_ARR[@]} / 2 ))"
+
+# Verify passing "${CARRANCA_ENV_FLAGS_ARR[@]}" preserves exact argv boundaries
+_capture_argv() {
+  local -a args=("$@")
+  printf '%s\n' "${#args[@]}"
+  printf '%s\n' "${args[@]}"
+}
+
+pushd "$TMPDIR" >/dev/null
+mapfile -t captured < <(_capture_argv "${CARRANCA_ENV_FLAGS_ARR[@]}")
+popd >/dev/null
+
+assert_eq "build_flags_array: argv count preserved without splitting/globbing" "6" "${captured[0]}"
+
+# Check each expected pair exists intact as adjacent -e and KEY=VAL elements
+found_space=0
+found_glob=0
+found_inject=0
+i=0
+while [ "$i" -lt "${#CARRANCA_ENV_FLAGS_ARR[@]}" ]; do
+  flag="${CARRANCA_ENV_FLAGS_ARR[$i]}"
+  val="${CARRANCA_ENV_FLAGS_ARR[$((i + 1))]}"
+  if [ "$flag" = "-e" ]; then
+    case "$val" in
+      "SPACE_VAR=hello world") found_space=1 ;;
+      "GLOB_VAR=*.txt") found_glob=1 ;;
+      "INJECT_VAR=x --privileged -v /:/host") found_inject=1 ;;
+    esac
+  fi
+  i=$((i + 2))
+done
+assert_eq "build_flags_array: SPACE_VAR intact as single element" "1" "$found_space"
+assert_eq "build_flags_array: GLOB_VAR intact without glob expansion" "1" "$found_glob"
+assert_eq "build_flags_array: INJECT_VAR intact without flag injection" "1" "$found_inject"
+
+# Also test flag-injection via passthrough and vars (yq)
+export PASSTHROUGH_INJECT="x --privileged -v /:/host"
+CONFIG_ARR2="$TMPDIR/env_array_passthrough.yml"
+cat > "$CONFIG_ARR2" <<'EOF'
+agents:
+  - name: test
+    command: test
+environment:
+  passthrough:
+    - PASSTHROUGH_INJECT
+EOF
+carranca_env_build_flags_array "$CONFIG_ARR2"
+assert_eq "build_flags_array passthrough: 2 elements" "2" "${#CARRANCA_ENV_FLAGS_ARR[@]}"
+assert_eq "build_flags_array passthrough: flag is -e" "-e" "${CARRANCA_ENV_FLAGS_ARR[0]}"
+assert_eq "build_flags_array passthrough: value intact" "PASSTHROUGH_INJECT=x --privileged -v /:/host" "${CARRANCA_ENV_FLAGS_ARR[1]}"
+unset PASSTHROUGH_INJECT
+
+# Calling on empty config resets CARRANCA_ENV_FLAGS_ARR
+carranca_env_build_flags_array "$CONFIG5"
+assert_eq "build_flags_array: resets array on empty config" "0" "${#CARRANCA_ENV_FLAGS_ARR[@]}"
+
 rm -rf "$TMPDIR"
 
 echo ""

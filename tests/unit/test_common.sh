@@ -51,6 +51,12 @@ assert_eq "carranca_die exits with code 1" "1" "$die_rc"
 rc=0; carranca_validate_extra_flags "test" "--env FOO=bar --label x=y" 2>/dev/null || rc=$?
 assert_eq "validate_extra_flags allows safe flags" "0" "$rc"
 
+rc=0; carranca_validate_extra_flags "test" "--label foo=bar --workdir /workspace -e MY_APP=1" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags allows --label, --workdir, -e MY_APP=1" "0" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "--annotation key=val --hostname agent-box" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags allows --annotation and --hostname" "0" "$rc"
+
 # Denied flag --privileged
 rc=0; carranca_validate_extra_flags "test" "--privileged" 2>/dev/null || rc=$?
 assert_eq "validate_extra_flags denies --privileged" "1" "$rc"
@@ -58,6 +64,55 @@ assert_eq "validate_extra_flags denies --privileged" "1" "$rc"
 # Denied flag --cap-add
 rc=0; carranca_validate_extra_flags "test" "--cap-add SYS_ADMIN" 2>/dev/null || rc=$?
 assert_eq "validate_extra_flags denies --cap-add" "1" "$rc"
+
+# Denied flag --user and --user=0:0
+user_err="$(carranca_validate_extra_flags "test" "--user 0:0" 2>&1)" && rc=0 || rc=$?
+assert_eq "validate_extra_flags denies --user 0:0" "1" "$rc"
+assert_contains "validate_extra_flags --user has clear error" "denied flag '--user'" "$user_err"
+
+rc=0; carranca_validate_extra_flags "test" "--user=0:0" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags denies --user=0:0" "1" "$rc"
+
+# Rejected flag --tmpfs
+rc=0; carranca_validate_extra_flags "test" "--tmpfs /workspace/.env" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects --tmpfs" "1" "$rc"
+
+# Rejected dangerous environment variables via -e / --env
+rc=0; carranca_validate_extra_flags "test" "-e LD_PRELOAD=/evil.so" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e LD_PRELOAD" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "--env AGENT_COMMAND=id" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects --env AGENT_COMMAND" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "--env=SESSION_ID=hijack" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects --env=SESSION_ID" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e POLICY_HOOKS=false" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e POLICY_HOOKS" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "--env NETWORK_POLICY_RULES=0.0.0.0:80" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects --env NETWORK_POLICY_RULES" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e CARRANCA_HOME=/tmp" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e CARRANCA_HOME" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e LD_LIBRARY_PATH=/evil" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e LD_LIBRARY_PATH" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e PATH=/evil" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e PATH" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e HOME=/evil" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e HOME" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e BASH_ENV=/evil.sh" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e BASH_ENV" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e ENV=/evil.sh" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects -e ENV" "1" "$rc"
+
+rc=0; carranca_validate_extra_flags "test" "-e" 2>/dev/null || rc=$?
+assert_eq "validate_extra_flags rejects trailing -e without value" "1" "$rc"
 
 # Unknown flag rejected
 rc=0; carranca_validate_extra_flags "test" "--unknown-flag" 2>/dev/null || rc=$?

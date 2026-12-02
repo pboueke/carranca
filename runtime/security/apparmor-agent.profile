@@ -84,12 +84,12 @@ profile carranca-agent flags=(attach_disconnected,mediate_deleted) {
   /proc/sys/kernel/osrelease r,
 
   # Device nodes (null sink, zero source, entropy, fd/pts)
-  /dev/null r,
+  /dev/null rw,
   /dev/zero r,
   /dev/urandom r,
   /dev/random r,
   /dev/fd/** r,
-  /dev/pts/** r,
+  /dev/pts/** rw,
 
   # Temp directories (read + write, see writable section below)
   /tmp/** r,
@@ -107,14 +107,14 @@ profile carranca-agent flags=(attach_disconnected,mediate_deleted) {
   /var/tmp/** w,
   /run/** rw,
 
-  # Project workspace — the agent needs to create/edit files here
-  /workspace/** w,
+  # Project workspace — the agent needs to create/edit/lock/hardlink files here
+  /workspace/** rwkl,
 
   # FIFO directory used for inter-process communication
   /fifo/** rw,
 
-  # Agent home directory
-  /home/carranca/** w,
+  # Agent home directory (including tool lockfiles in cache home)
+  /home/carranca/** rwk,
 
   # ── Execute permissions ─────────────────────────────────────────
   # Common tool directories — inherit the current profile (ix)
@@ -125,4 +125,6 @@ profile carranca-agent flags=(attach_disconnected,mediate_deleted) {
 
   # Shared libraries need mmap-read (mr) to be loaded by the linker
   /usr/lib/** mr,
+  /lib/** mr,
+  /lib64/** mr,
 }

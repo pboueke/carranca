@@ -40,6 +40,8 @@
         "pipe",
         "pipe2",
         "copy_file_range",
+        "splice",
+        "fadvise64",
 
         "getcwd",
         "chdir",
@@ -67,6 +69,7 @@
         "fchown",
         "fchownat",
         "lchown",
+        "utimensat",
         "umask",
 
         "clone",
@@ -74,7 +77,6 @@
         "fork",
         "vfork",
         "execve",
-        "execveat",
         "exit",
         "exit_group",
         "wait4",
@@ -107,7 +109,6 @@
         "munlock",
         "mlockall",
         "munlockall",
-        "memfd_create",
 
         "rt_sigaction",
         "rt_sigprocmask",

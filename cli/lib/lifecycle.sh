@@ -9,8 +9,8 @@
 #   CARRANCA_HOME, STATE_BASE, WORKSPACE, SESSION_ID, STATE_DIR,
 #   REPO_ID, REPO_NAME, SELECTED_AGENT_NAME, AGENT_COMMAND, AGENT_ADAPTER,
 #   CONTAINER_RUNTIME, HOST_UID, HOST_GID, HOST_GROUPS, AGENT_HOME,
-#   LOGGER_CAP_FLAGS, AGENT_IDENTITY_FLAGS,
-#   (and all policy/security/volume flags computed by run.sh config phase)
+#   LOGGER_CAP_FLAGS_ARR, AGENT_IDENTITY_FLAGS_ARR,
+#   (and all policy/security/volume *_ARR flags computed by run.sh config phase)
 #
 # For multi-agent orchestration, the caller overrides naming globals
 # (LOGGER_NAME, AGENT_CONTAINER_NAME, etc.) per agent before calling.
@@ -41,8 +41,8 @@ carranca_lifecycle_create_fifo() {
 # Start the logger container (detached).
 # Globals: LOGGER_NAME, FIFO_VOLUME, WORKSPACE, STATE_DIR, SESSION_ID,
 #          REPO_ID, REPO_NAME, SELECTED_AGENT_NAME, AGENT_ADAPTER,
-#          CONTAINER_RUNTIME, AGENT_CONTAINER_NAME, LOGGER_CAP_FLAGS,
-#          PTRACE_CAP_FLAG, SECRETMON_CAP_FLAG, LOGGER_EXTRA_FLAGS,
+#          CONTAINER_RUNTIME, AGENT_CONTAINER_NAME, LOGGER_CAP_FLAGS_ARR,
+#          PTRACE_CAP_FLAGS_ARR, SECRETMON_CAP_FLAGS_ARR, LOGGER_EXTRA_FLAGS_ARR,
 #          LOGGER_IMAGE, WATCHED_PATHS_ENV, EXECVE_TRACING, RESOURCE_INTERVAL,
 #          SECRET_MONITORING, NETWORK_LOGGING, NETWORK_INTERVAL, MAX_DURATION,
 #          RESOURCE_MEMORY, ENFORCE_WATCHED_PATHS, ENFORCED_PATHS,
@@ -50,11 +50,10 @@ carranca_lifecycle_create_fifo() {
 #          INDEPENDENT_OBSERVER, HOST_GID
 carranca_lifecycle_start_logger() {
   carranca_log info "Starting logger..."
-  # shellcheck disable=SC2086
   carranca_runtime_run -d --rm \
     --name "$LOGGER_NAME" \
-    $LOGGER_CAP_FLAGS \
-    $PTRACE_CAP_FLAG \
+    ${LOGGER_CAP_FLAGS_ARR[@]+"${LOGGER_CAP_FLAGS_ARR[@]}"} \
+    ${PTRACE_CAP_FLAGS_ARR[@]+"${PTRACE_CAP_FLAGS_ARR[@]}"} \
     -v "$FIFO_VOLUME:/fifo" \
     -v "$WORKSPACE:/workspace:ro" \
     -v "$STATE_DIR:/state" \
@@ -82,8 +81,8 @@ carranca_lifecycle_start_logger() {
     -e "NETWORK_POLICY_RULES=${NETWORK_POLICY_RULES:-}" \
     -e "INDEPENDENT_OBSERVER=${INDEPENDENT_OBSERVER:-}" \
     -e "AGENT_GID=$HOST_GID" \
-    $SECRETMON_CAP_FLAG \
-    $LOGGER_EXTRA_FLAGS \
+    ${SECRETMON_CAP_FLAGS_ARR[@]+"${SECRETMON_CAP_FLAGS_ARR[@]}"} \
+    ${LOGGER_EXTRA_FLAGS_ARR[@]+"${LOGGER_EXTRA_FLAGS_ARR[@]}"} \
     "$LOGGER_IMAGE" >/dev/null
 }
 
@@ -108,7 +107,6 @@ carranca_lifecycle_wait_fifo() {
 carranca_lifecycle_start_observer() {
   [ "$INDEPENDENT_OBSERVER" = "true" ] || return 0
   carranca_log info "Starting independent observer..."
-  # shellcheck disable=SC2086
   carranca_runtime_run -d --rm \
     --name "$OBSERVER_NAME" \
     --pid=host \
@@ -151,59 +149,60 @@ carranca_lifecycle_resolve_agent_id() {
 }
 
 # Run the agent container interactively. Sets AGENT_EXIT_CODE.
-# Globals: AGENT_CONTAINER_NAME, AGENT_IDENTITY_FLAGS, PID_NS_FLAG,
+# Globals: AGENT_CONTAINER_NAME, AGENT_IDENTITY_FLAGS_ARR, PID_NS_FLAGS_ARR,
 #          FIFO_VOLUME, WORKSPACE, CARRANCA_EMPTY_DIR, AGENT_HOME,
-#          CACHE_FLAGS, CUSTOM_VOLUME_FLAGS, SKILL_MOUNT_FLAGS,
-#          EXTRA_GROUP_FLAGS, SECCOMP_FLAG, APPARMOR_FLAG,
-#          CAP_DROP_FLAG, CAP_ADD_FLAGS, AGENT_COMMAND, SESSION_ID,
-#          NETWORK_FLAG, RESOURCE_LIMIT_FLAGS, READ_ONLY_FLAGS,
-#          FILESYSTEM_RO_FLAGS, POLICY_HOOKS_FLAGS, POLICY_HOOKS_ENV,
-#          NETWORK_POLICY_FLAGS, NETWORK_POLICY_ENV,
-#          NETWORK_POLICY_ENTRYPOINT, EXTRA_FLAGS, AGENT_ENV_FLAGS, AGENT_IMAGE
+#          CACHE_FLAGS_ARR, CUSTOM_VOLUME_FLAGS_ARR, SKILL_MOUNT_FLAGS_ARR,
+#          EXTRA_GROUP_FLAGS_ARR, SECCOMP_FLAGS_ARR, APPARMOR_FLAGS_ARR,
+#          CAP_DROP_FLAGS_ARR, CAP_ADD_FLAGS_ARR, AGENT_COMMAND, SESSION_ID,
+#          NETWORK_FLAGS_ARR, RESOURCE_LIMIT_FLAGS_ARR, READ_ONLY_FLAGS_ARR,
+#          FILESYSTEM_RO_FLAGS_ARR, POLICY_HOOKS_FLAGS_ARR, POLICY_HOOKS_ENV_ARR,
+#          NETWORK_POLICY_FLAGS_ARR, NETWORK_POLICY_ENV_ARR,
+#          NETWORK_POLICY_ENTRYPOINT_ARR, EXTRA_FLAGS_ARR, AGENT_ENV_FLAGS_ARR,
+#          AGENT_IMAGE
 carranca_lifecycle_run_agent() {
-  local tty_flags="-i"
+  local -a tty_flags=(-i)
   if [ -t 0 ]; then
-    tty_flags="-it"
+    tty_flags=(-it)
   fi
 
-  local effective_identity_flags="$AGENT_IDENTITY_FLAGS"
-  if [ -n "$NETWORK_POLICY_ENTRYPOINT" ]; then
-    effective_identity_flags=""
+  local -a _np_entry=(${NETWORK_POLICY_ENTRYPOINT_ARR[@]+"${NETWORK_POLICY_ENTRYPOINT_ARR[@]}"})
+  local -a effective_identity_flags=()
+  if [ "${#_np_entry[@]}" -eq 0 ]; then
+    effective_identity_flags=(${AGENT_IDENTITY_FLAGS_ARR[@]+"${AGENT_IDENTITY_FLAGS_ARR[@]}"})
   fi
 
   AGENT_EXIT_CODE=0
-  # shellcheck disable=SC2086
-  carranca_runtime_run $tty_flags --rm \
+  carranca_runtime_run "${tty_flags[@]}" --rm \
     --name "$AGENT_CONTAINER_NAME" \
-    $effective_identity_flags \
-    $PID_NS_FLAG \
+    ${effective_identity_flags[@]+"${effective_identity_flags[@]}"} \
+    ${PID_NS_FLAGS_ARR[@]+"${PID_NS_FLAGS_ARR[@]}"} \
     -v "$FIFO_VOLUME:/fifo" \
     -v "$WORKSPACE:/workspace:rw" \
     -v "$CARRANCA_EMPTY_DIR:/workspace/.carranca:ro" \
     -v /dev/null:/workspace/.carranca.yml:ro \
     -e "HOME=$AGENT_HOME" \
     -e "USER=carranca" \
-    $CACHE_FLAGS \
-    $CUSTOM_VOLUME_FLAGS \
-    $SKILL_MOUNT_FLAGS \
-    $EXTRA_GROUP_FLAGS \
-    $SECCOMP_FLAG \
-    $APPARMOR_FLAG \
-    $CAP_DROP_FLAG \
-    $CAP_ADD_FLAGS \
+    ${CACHE_FLAGS_ARR[@]+"${CACHE_FLAGS_ARR[@]}"} \
+    ${CUSTOM_VOLUME_FLAGS_ARR[@]+"${CUSTOM_VOLUME_FLAGS_ARR[@]}"} \
+    ${SKILL_MOUNT_FLAGS_ARR[@]+"${SKILL_MOUNT_FLAGS_ARR[@]}"} \
+    ${EXTRA_GROUP_FLAGS_ARR[@]+"${EXTRA_GROUP_FLAGS_ARR[@]}"} \
+    ${SECCOMP_FLAGS_ARR[@]+"${SECCOMP_FLAGS_ARR[@]}"} \
+    ${APPARMOR_FLAGS_ARR[@]+"${APPARMOR_FLAGS_ARR[@]}"} \
+    ${CAP_DROP_FLAGS_ARR[@]+"${CAP_DROP_FLAGS_ARR[@]}"} \
+    ${CAP_ADD_FLAGS_ARR[@]+"${CAP_ADD_FLAGS_ARR[@]}"} \
     -e "AGENT_COMMAND=$AGENT_COMMAND" \
     -e "SESSION_ID=$SESSION_ID" \
-    $NETWORK_FLAG \
-    $RESOURCE_LIMIT_FLAGS \
-    $READ_ONLY_FLAGS \
-    $FILESYSTEM_RO_FLAGS \
-    $POLICY_HOOKS_FLAGS \
-    $POLICY_HOOKS_ENV \
-    $NETWORK_POLICY_FLAGS \
-    $NETWORK_POLICY_ENV \
-    $NETWORK_POLICY_ENTRYPOINT \
-    $AGENT_ENV_FLAGS \
-    $EXTRA_FLAGS \
+    ${NETWORK_FLAGS_ARR[@]+"${NETWORK_FLAGS_ARR[@]}"} \
+    ${RESOURCE_LIMIT_FLAGS_ARR[@]+"${RESOURCE_LIMIT_FLAGS_ARR[@]}"} \
+    ${READ_ONLY_FLAGS_ARR[@]+"${READ_ONLY_FLAGS_ARR[@]}"} \
+    ${FILESYSTEM_RO_FLAGS_ARR[@]+"${FILESYSTEM_RO_FLAGS_ARR[@]}"} \
+    ${POLICY_HOOKS_FLAGS_ARR[@]+"${POLICY_HOOKS_FLAGS_ARR[@]}"} \
+    ${POLICY_HOOKS_ENV_ARR[@]+"${POLICY_HOOKS_ENV_ARR[@]}"} \
+    ${NETWORK_POLICY_FLAGS_ARR[@]+"${NETWORK_POLICY_FLAGS_ARR[@]}"} \
+    ${NETWORK_POLICY_ENV_ARR[@]+"${NETWORK_POLICY_ENV_ARR[@]}"} \
+    ${NETWORK_POLICY_ENTRYPOINT_ARR[@]+"${NETWORK_POLICY_ENTRYPOINT_ARR[@]}"} \
+    ${AGENT_ENV_FLAGS_ARR[@]+"${AGENT_ENV_FLAGS_ARR[@]}"} \
+    ${EXTRA_FLAGS_ARR[@]+"${EXTRA_FLAGS_ARR[@]}"} \
     "$AGENT_IMAGE" || AGENT_EXIT_CODE=$?
 }
 
