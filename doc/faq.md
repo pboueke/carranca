@@ -10,7 +10,10 @@ dependencies. `shellcheck` enforces lint on every commit.
 
 `.carranca.yml` is operator configuration, like a Makefile or CI workflow. The
 operator controls what command runs. Carranca does not accept agent-authored
-commands. The config is hidden from the agent at runtime.
+commands. Config files (`.carranca.yml`, workspace-internal `CARRANCA_CONFIG_FILE`,
+and `.carranca/`) are overlaid at runtime (though committed versions remain
+readable via git history if tracked), and `--user`, `--tmpfs`, or loader/runtime
+env overrides in repo configs require `--trust-repo-flags`.
 
 **The HMAC key is on the same machine**
 

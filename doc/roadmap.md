@@ -111,7 +111,7 @@ resource samples. Makes session review fast and intuitive.
 ## Phase 4 — Policy enforcement
 
 Move from advisory policies (prompt-level guidance) to technical
-enforcement that the agent cannot bypass.
+policy controls and cooperative pre-commit guardrails.
 
 ### ~~4.1 Fine-grained network policies~~ ✓
 Replace the boolean `runtime.network` with a policy object:
@@ -121,7 +121,7 @@ runtime:
   network:
     default: deny
     allow:
-      - "*.anthropic.com:443"
+      - "api.anthropic.com:443"
       - "registry.npmjs.org:443"
 ```
 
@@ -135,9 +135,9 @@ agent from writing outside allowed directories.
 
 ### ~~4.3 Technical policy hooks~~ ✓
 Replace prompt-level `docs_before_code` and `tests_before_impl` with
-enforceable pre-commit hooks injected into the agent container. The
-agent cannot commit code that violates the policy. Log violations as
-`policy_event` entries.
+cooperative pre-commit guardrails injected into the agent container via
+`core.hooksPath` (bypassable by an adversarial agent; hard enforcement belongs
+on the host or in CI). Log violations as `policy_event` entries.
 
 ### ~~4.4 Resource limits~~ ✓
 Enforce CPU, memory, and disk quotas per session via cgroup limits.
@@ -217,7 +217,7 @@ comparison via `--repo-a`/`--repo-b`.
 
 Strengthen the runtime against known gaps, establish security project
 hygiene, and improve first-contact presentation before broader community
-exposure. See [phase7.md](phase7.md) for the full breakdown.
+exposure.
 
 Items include: IPv6 egress filtering, allowlist-based seccomp profile,
 SECURITY.md, base image pinning, integration tests in CI, example

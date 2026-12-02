@@ -8,9 +8,10 @@ Get from zero to a running agent session in under five minutes.
   [Docker](https://www.docker.com/). Carranca auto-detects which is available;
   set `CARRANCA_CONTAINER_RUNTIME` to force one.
 - **Bash 4+** (ships with most Linux distributions; on macOS use `brew install bash`).
-- An **agent CLI** already installed on your host (e.g. `codex`, `claude`, or
-  `opencode`). Carranca runs the agent inside a container, but `carranca init`
-  needs to know which starter to scaffold.
+- **API credentials** (or CLI login) for your chosen agent (`codex`, `claude`, or
+  `opencode`). The agent CLI itself is installed **inside the container** via
+  `.carranca/Containerfile` — it does not need to be installed on your host;
+  `carranca init --agent <name>` scaffolds the matching starter configuration.
 
 ## Install
 

@@ -46,7 +46,7 @@ transient images.
        │     └── writes events to FIFO with source: "observer"
        │
        └── <runtime> run -it (agent)
-             ├── --cap-drop ALL, --read-only, seccomp profile
+             ├── --cap-drop ALL, --read-only, built-in/strict seccomp profile
              ├── shell-wrapper opens FIFO
              ├── writes shell events to FIFO
              ├── heartbeat every 30s
@@ -110,7 +110,7 @@ Two or three containers share a tmpfs volume containing a Unix FIFO:
 - The user installs their agent CLI, language runtimes, tools
 - Mounts: FIFO volume (rw), workspace (rw), optional cache dir (rw), optional custom volumes, repo-local Carranca skills during `run`, repo-local user skills, and install-managed Carranca skills during `config`
 - Runs as the invoking host UID:GID on Linux, or `--userns keep-id` on rootless Podman, so bind-mounted workspace writes keep usable host ownership
-- Hardened by default: `--cap-drop ALL`, `--read-only` root filesystem, seccomp profile blocking dangerous syscalls
+- Hardened by default: `--cap-drop ALL`, `--read-only` root filesystem, and the container runtime's built-in allowlist seccomp profile (or Carranca's tighter allowlist via `runtime.seccomp_profile: strict`)
 - The shell wrapper is always injected as the entrypoint
 - When fine-grained network policies are active (`runtime.network` object form),
   the entrypoint is overridden to `network-setup.sh` which applies iptables rules
@@ -190,9 +190,11 @@ depends on the runtime and network configuration:
   `--userns-remap` is supported but not the default configuration.
 - **Network policy mode** (`network-setup.sh`) is the one case where the
   entrypoint starts as container root — it needs to apply iptables and
-  ip6tables rules. After configuring the firewall it drops privileges to the
-  target UID:GID via `su`. Both values are validated as positive integers > 0
-  before the transition.
+  ip6tables rules. After configuring the firewall, every code path in
+  `network-setup.sh` drops privileges to the validated target UID:GID (> 0)
+  using `su-exec` as primary (direct exec, no fork) with a validated `su`
+  fallback (failing closed if a read-only rootfs prevents user creation when
+  switching).
 
 Because the container UID matches the host UID in every mode, workspace files
 written by the agent retain usable host ownership — no post-session `chown` is

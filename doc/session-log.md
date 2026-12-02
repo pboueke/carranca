@@ -44,12 +44,13 @@ Typical lifecycle patterns:
 Commands executed through the shell wrapper.
 
 ```json
-{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-22T09:45:02Z","session_id":"abc12345","command":"npm test","exit_code":0,"duration_ms":3420,"cwd":"/workspace/src","seq":4}
+{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-22T09:45:02Z","start_ts":"2026-03-22T09:44:59Z","session_id":"abc12345","command":"npm test","exit_code":0,"duration_ms":3420,"cwd":"/workspace/src","seq":4}
 ```
 
 Today this records the top-level configured agent command as seen by the
-wrapper. It does not trace every subprocess or internal tool call the agent may
-spawn after startup.
+wrapper, including `start_ts` (command start timestamp) used for
+cross-referencing against independent `execve_event` observations. It does not
+trace every subprocess or internal tool call the agent may spawn after startup.
 
 **Limitation:** Agent-native operations such as direct file edits via tool APIs
 still bypass shell-wrapper command capture.
@@ -157,7 +158,7 @@ To verify an exported archive independently:
 ```bash
 # Verify the archive signature
 KEY="$(cat <session-id>/<session-id>.hmac-key)"
-openssl dgst -sha256 -macopt "hexkey:$KEY" -hex <session-id>.tar | awk '{print $NF}'
+openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" -hex <session-id>.tar | awk '{print $NF}'
 cat <session-id>.tar.sig
 ```
 
@@ -190,7 +191,8 @@ Malformed data received on the FIFO.
 
 ### `execve_event`
 
-Process execution captured by strace. When
+Process execution (`execve` and `execveat` syscalls, captured with `-s 256`
+argument length) traced by strace. When
 `observability.independent_observer: true`, the observer sidecar always runs
 strace from outside the agent's PID namespace (source: `observer`) regardless
 of the `execve_tracing` setting. When `independent_observer` is not enabled,
@@ -271,13 +273,13 @@ fail structural or temporal validation. These events are always emitted
 |--------|---------|
 | `missing_required_fields` | FIFO event missing `type`, `source`, `ts`, or `session_id` |
 | `timestamp_before_session` | Event `ts` is before the session start time |
-| `timestamp_future` | Event `ts` is more than 5 seconds in the future |
-| `timestamp_regression` | Event `ts` regresses more than 60 seconds from the previous FIFO event |
+| `timestamp_future` | Event `ts` is more than 2 seconds in the future |
+| `timestamp_regression` | Event `ts` regresses more than 30 seconds from the previous FIFO event |
 | `seq_injection_attempt` | FIFO event contains `seq` or `hmac` fields (logger is sole authority) |
 | `source_impersonation` | FIFO event claims a `source` that only writes directly to the log (`strace`, `inotifywait`, `carranca`, etc.) |
 | `observer_token_invalid` | FIFO event claims `source:"observer"` but does not carry a valid authentication token |
-| `shell_command_without_execve` | Shell command reported by agent has no corresponding execve event from the observer within ±3s (best-effort heuristic; review recommended) |
-| `unmatched_execve_activity` | Execve event observed by the observer has no corresponding shell command from the agent within ±3s (best-effort heuristic; review recommended) |
+| `shell_command_without_execve` | Shell command reported by agent has no corresponding execve event from the observer within `[start_ts - 3s, ts + 3s]` (best-effort heuristic; review recommended) |
+| `unmatched_execve_activity` | Execve event observed by the observer has no corresponding shell command from the agent within `[start_ts - 3s, ts + 3s]` (best-effort heuristic; review recommended) |
 
 ### Session timeline
 
@@ -289,7 +291,7 @@ carranca log --timeline --session abc12345
 
 Each event type maps to a glyph: `>>` lifecycle, `$` command, `F+/F~/F-`
 file mutation, `X` execve, `N` network, `R` resource, `A` file access,
-`P` policy, `!` integrity.
+`P` policy, `!` integrity (`integrity_event` and `invalid_event`).
 
 ## Event provenance
 
@@ -355,6 +357,7 @@ developers:
 - file-event totals split by create, modify, and delete
 - top touched paths ranked by event count
 - command totals, failures, and ordered shell-wrapper command list
+- integrity warnings (`integrity_event` and `invalid_event` counts and reasons)
 
 Examples:
 

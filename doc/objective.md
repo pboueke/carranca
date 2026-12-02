@@ -4,7 +4,7 @@ Carranca is a workflow, policy, and audit layer that wraps coding-agent
 execution inside operator-controlled containers, whether on a developer's
 local machine or in CI and headless automation. It makes day-to-day development
 with coding agents more practical and disciplined, giving engineers reviewable
-evidence, enforceable guardrails, and live session visibility without giving up
+evidence, bounded execution controls, and live session visibility without giving up
 repo context.
 
 Carranca does not claim to replace stronger isolation substrates or
@@ -33,9 +33,10 @@ Carranca already provides:
 - **Deep observability**: shell-command capture, file mutation events, execve
   tracing, network connection logging, resource sampling, and secret-read
   monitoring
-- **Technical policy enforcement**: network filtering, resource limits,
-  time-boxed sessions, read-only overlays for watched paths, and pre-commit
-  policy hooks
+- **Technical policy controls and guardrails**: network filtering, resource
+  limits, host-enforced time-boxed sessions, read-only overlays for watched
+  paths, and cooperative pre-commit policy hooks (host/CI checks provide hard
+  commit gating)
 - **Adversarial hardening**: all capabilities dropped, read-only root
   filesystem, seccomp filtering, FIFO forgery detection, and an independent
   observer sidecar for cross-referencing agent-reported events against

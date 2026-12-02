@@ -36,5 +36,5 @@ jobs:
       - name: Run unit tests
         run: make test
 
-  # Integration tests require podman and are run locally via `make test-all`.
-  # They are not included in CI due to container runtime dependencies.
+  # Integration and failure tests require a container runtime (Podman or Docker)
+  # and run via .github/workflows/integration.yml (weekly/manual) or `make test-all`.
