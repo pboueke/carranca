@@ -539,6 +539,301 @@ assert_eq "env override: reads agent from custom config" "custom-agent" "$name"
 
 CARRANCA_CONFIG_FILE="$_save_config"
 
+# --- Test Python-like fake yq rejection & awk fallback ---
+
+FAKE_YQ_BIN="$TMPDIR/fake-yq-bin"
+mkdir -p "$FAKE_YQ_BIN"
+cat > "$FAKE_YQ_BIN/yq" <<'EOF'
+#!/usr/bin/env bash
+# Simulate kislyuk Python yq which does not support Go yq v4 `eval`
+if [ "${1:-}" = "eval" ]; then
+  echo "usage: yq [options] jq_filter [file ...]" >&2
+  exit 2
+fi
+exit 0
+EOF
+chmod +x "$FAKE_YQ_BIN/yq"
+
+_save_path="$PATH"
+_save_has_yq="$_CARRANCA_HAS_YQ"
+PATH="$FAKE_YQ_BIN:$PATH"
+_CARRANCA_HAS_YQ=""
+
+rc=0
+carranca_config_has_yq || rc=$?
+assert_eq "Python-like yq causes carranca_config_has_yq to return false" "1" "$rc"
+assert_eq "Python-like yq sets _CARRANCA_HAS_YQ=no" "no" "$_CARRANCA_HAS_YQ"
+
+PYTHON_YQ_CFG="$TMPDIR/python-yq.yml"
+cat > "$PYTHON_YQ_CFG" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+runtime:
+  network: true
+EOF
+
+val="$(carranca_config_get runtime.network "$PYTHON_YQ_CFG")"
+assert_eq "awk fallback works cleanly when Python-like yq is on PATH" "true" "$val"
+
+PATH="$_save_path"
+_CARRANCA_HAS_YQ="$_save_has_yq"
+
+# --- Test 4-space indented agents with Go yq v4 ---
+
+if carranca_config_has_yq; then
+  FOUR_SPACE_CONFIG="$TMPDIR/four-space.yml"
+  cat > "$FOUR_SPACE_CONFIG" <<'EOF'
+agents:
+    - name: indented-codex
+      adapter: codex
+      command: codex --model gpt-5.4
+    - name: indented-shell
+      adapter: stdin
+      command: bash
+runtime:
+    engine: auto
+EOF
+
+  mapfile -t fs_names < <(carranca_config_agent_names "$FOUR_SPACE_CONFIG")
+  assert_eq "4-space agents count with yq" "2" "${#fs_names[@]}"
+  assert_eq "4-space agents[0] with yq" "indented-codex" "${fs_names[0]}"
+  assert_eq "4-space agents[1] with yq" "indented-shell" "${fs_names[1]}"
+
+  fs_cmd="$(carranca_config_agent_field indented-codex command "$FOUR_SPACE_CONFIG")"
+  assert_eq "4-space agent field with yq" "codex --model gpt-5.4" "$fs_cmd"
+fi
+
+# --- Test policy.max_duration: 0 passes validation ---
+
+cat > "$VALIDATE_CONFIG" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+policy:
+  max_duration: 0
+EOF
+rc=0; (carranca_config_validate_values "$VALIDATE_CONFIG" 2>/dev/null) || rc=$?
+assert_eq "validate_values accepts max_duration: 0" "0" "$rc"
+
+# --- Test standalone sourcing of config.sh + carranca_config_validate ---
+
+STANDALONE_CFG="$TMPDIR/standalone.yml"
+cat > "$STANDALONE_CFG" <<'EOF'
+agents:
+  - name: codex
+    adapter: codex
+    command: codex
+runtime:
+  engine: podman
+  network: true
+EOF
+rc=0
+bash -c '
+  source "$1/cli/lib/common.sh"
+  source "$1/cli/lib/config.sh"
+  carranca_config_validate "$2" 2>/dev/null
+' _ "$SCRIPT_DIR" "$STANDALONE_CFG" || rc=$?
+assert_eq "standalone config.sh validate works without pre-sourcing runtime.sh" "0" "$rc"
+
+# --- Test carranca_config_network_mode global config fallback ---
+
+_save_config="$CARRANCA_CONFIG_FILE"
+_save_global="$CARRANCA_GLOBAL_CONFIG"
+
+NET_PROJ="$TMPDIR/net-proj.yml"
+NET_GLOBAL_FALSE="$TMPDIR/net-global-false.yml"
+NET_GLOBAL_FILTERED="$TMPDIR/net-global-filtered.yml"
+
+cat > "$NET_PROJ" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+EOF
+cat > "$NET_GLOBAL_FALSE" <<'EOF'
+runtime:
+  network: false
+EOF
+cat > "$NET_GLOBAL_FILTERED" <<'EOF'
+runtime:
+  network:
+    default: deny
+    allow:
+      - api.anthropic.com:443
+EOF
+
+CARRANCA_CONFIG_FILE="$NET_PROJ"
+CARRANCA_GLOBAL_CONFIG="$NET_GLOBAL_FALSE"
+assert_eq "network_mode falls back to global runtime.network: false" "none" "$(carranca_config_network_mode)"
+
+if carranca_config_has_yq; then
+  CARRANCA_GLOBAL_CONFIG="$NET_GLOBAL_FILTERED"
+  assert_eq "network_mode falls back to global runtime.network.default: deny" "filtered" "$(carranca_config_network_mode)"
+fi
+
+# Project override beats global
+NET_PROJ_TRUE="$TMPDIR/net-proj-true.yml"
+cat > "$NET_PROJ_TRUE" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+runtime:
+  network: true
+EOF
+CARRANCA_CONFIG_FILE="$NET_PROJ_TRUE"
+CARRANCA_GLOBAL_CONFIG="$NET_GLOBAL_FALSE"
+assert_eq "network_mode project runtime.network: true overrides global false" "full" "$(carranca_config_network_mode)"
+
+CARRANCA_CONFIG_FILE="$_save_config"
+CARRANCA_GLOBAL_CONFIG="$_save_global"
+
+# --- Test carranca_config_merge_proposal (yq and awk fallback) ---
+
+ORIG_MERGE="$TMPDIR/orig-merge.yml"
+PROP_MERGE="$TMPDIR/prop-merge.yml"
+
+cat > "$ORIG_MERGE" <<'EOF'
+agents:
+  - name: codex
+    adapter: codex
+    command: codex
+runtime:
+  engine: auto
+  network:
+    default: deny
+    allow:
+      - api.anthropic.com:443
+      - registry.npmjs.org:443
+  seccomp_profile: default
+volumes:
+  cache: true
+policy:
+  docs_before_code: enforce
+  max_duration: 600
+watched_paths:
+  - .env
+  - secrets/
+observability:
+  independent_observer: true
+environment:
+  passthrough:
+    - OPENAI_API_KEY
+custom_section:
+  keep_me: yes
+EOF
+
+cat > "$PROP_MERGE" <<'EOF'
+agents:
+  - name: codex
+    adapter: codex
+    command: codex --model o3
+  - name: claude
+    adapter: claude
+    command: claude
+runtime:
+  engine: podman
+  network: true
+  seccomp_profile: default
+volumes:
+  cache: false
+policy:
+  docs_before_code: off
+  max_duration: 999999
+injected_bad_section:
+  foo: bar
+EOF
+
+_verify_merged_config() {
+  local label="$1"
+  local merged="$2"
+
+  assert_eq "$label: proposed agent[0] command kept" "codex --model o3" "$(carranca_config_agent_field codex command "$merged")"
+  assert_eq "$label: proposed agent[1] added" "claude" "$(carranca_config_agent_field claude command "$merged")"
+  assert_eq "$label: proposed runtime.engine kept" "podman" "$(carranca_config_get runtime.engine "$merged")"
+  assert_eq "$label: proposed volumes.cache kept" "false" "$(carranca_config_get volumes.cache "$merged")"
+
+  assert_eq "$label: original policy.docs_before_code preserved" "enforce" "$(carranca_config_get policy.docs_before_code "$merged")"
+  assert_eq "$label: original policy.max_duration preserved" "600" "$(carranca_config_get policy.max_duration "$merged")"
+
+  mapfile -t wp < <(carranca_config_get_list watched_paths "$merged")
+  assert_eq "$label: original watched_paths count preserved" "2" "${#wp[@]}"
+  assert_eq "$label: original watched_paths[1] preserved" "secrets/" "${wp[1]}"
+
+  assert_eq "$label: original observability preserved" "true" "$(carranca_config_get observability.independent_observer "$merged")"
+
+  mapfile -t ep < <(carranca_config_get_list environment.passthrough "$merged")
+  assert_eq "$label: original environment.passthrough preserved" "OPENAI_API_KEY" "${ep[0]}"
+  assert_eq "$label: original custom_section preserved" "yes" "$(carranca_config_get custom_section.keep_me "$merged")"
+  assert_eq "$label: disallowed injected section dropped" "" "$(carranca_config_get injected_bad_section.foo "$merged")"
+
+  local merged_content
+  merged_content="$(cat "$merged")"
+  assert_contains "$label: original runtime.network.default preserved" "default: deny" "$merged_content"
+  assert_contains "$label: original runtime.network allowlist preserved" "api.anthropic.com:443" "$merged_content"
+  assert_not_contains "$label: agent network: true did not overwrite allowlist" "network: true" "$merged_content"
+}
+
+if carranca_config_has_yq; then
+  MERGED_YQ="$TMPDIR/merged-yq.yml"
+  carranca_config_merge_proposal "$ORIG_MERGE" "$PROP_MERGE" "$MERGED_YQ"
+  _verify_merged_config "merge(yq)" "$MERGED_YQ"
+
+  # Boolean runtime.network in original can be updated by proposal
+  ORIG_BOOL="$TMPDIR/orig-bool.yml"
+  PROP_BOOL="$TMPDIR/prop-bool.yml"
+  MERGED_BOOL="$TMPDIR/merged-bool.yml"
+  cat > "$ORIG_BOOL" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+runtime:
+  network: true
+policy:
+  max_duration: 300
+EOF
+  cat > "$PROP_BOOL" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+runtime:
+  network: false
+EOF
+  carranca_config_merge_proposal "$ORIG_BOOL" "$PROP_BOOL" "$MERGED_BOOL"
+  assert_eq "merge(yq): boolean runtime.network update kept" "false" "$(carranca_config_get runtime.network "$MERGED_BOOL")"
+  assert_eq "merge(yq): policy preserved on boolean config" "300" "$(carranca_config_get policy.max_duration "$MERGED_BOOL")"
+fi
+
+# Force awk fallback for merge test
+_save_has_yq="$_CARRANCA_HAS_YQ"
+_CARRANCA_HAS_YQ="no"
+MERGED_AWK="$TMPDIR/merged-awk.yml"
+carranca_config_merge_proposal "$ORIG_MERGE" "$PROP_MERGE" "$MERGED_AWK"
+_verify_merged_config "merge(awk)" "$MERGED_AWK"
+
+ORIG_BOOL_AWK="$TMPDIR/orig-bool-awk.yml"
+PROP_BOOL_AWK="$TMPDIR/prop-bool-awk.yml"
+MERGED_BOOL_AWK="$TMPDIR/merged-bool-awk.yml"
+cat > "$ORIG_BOOL_AWK" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+runtime:
+  network: true
+policy:
+  max_duration: 300
+EOF
+cat > "$PROP_BOOL_AWK" <<'EOF'
+agents:
+  - name: codex
+    command: codex
+runtime:
+  network: false
+EOF
+carranca_config_merge_proposal "$ORIG_BOOL_AWK" "$PROP_BOOL_AWK" "$MERGED_BOOL_AWK"
+assert_eq "merge(awk): boolean runtime.network update kept" "false" "$(carranca_config_get runtime.network "$MERGED_BOOL_AWK")"
+assert_eq "merge(awk): policy preserved on boolean config" "300" "$(carranca_config_get policy.max_duration "$MERGED_BOOL_AWK")"
+_CARRANCA_HAS_YQ="$_save_has_yq"
+
 rm -rf "$TMPDIR"
 
 echo ""

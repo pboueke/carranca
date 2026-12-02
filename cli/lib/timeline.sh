@@ -86,9 +86,9 @@ carranca_session_render_timeline() {
         event="$(carranca_json_get_string "$line" "event")"
         path="$(carranca_json_get_string "$line" "path")"
         case "$event" in
-          CREATE) glyph="F+" ;;
-          MODIFY) glyph="F~" ;;
-          DELETE) glyph="F-" ;;
+          CREATE|CREATE,*|MOVED_TO|MOVED_TO,*) glyph="F+" ;;
+          MODIFY|MODIFY,*) glyph="F~" ;;
+          DELETE|DELETE,*|MOVED_FROM|MOVED_FROM,*) glyph="F-" ;;
           *)      glyph="F?" ;;
         esac
         detail="$path $event"
@@ -134,6 +134,14 @@ carranca_session_render_timeline() {
         action="$(carranca_json_get_string "$line" "action")"
         p_detail="$(carranca_json_get_string "$line" "detail")"
         detail="[$policy] $action: $p_detail"
+        ;;
+      integrity_event)
+        glyph=" !"
+        reason="$(carranca_json_get_string "$line" "reason")"
+        local i_detail
+        i_detail="$(carranca_json_get_string "$line" "detail")"
+        detail="integrity: $reason"
+        [ -n "$i_detail" ] && detail="$detail ($i_detail)"
         ;;
       invalid_event)
         glyph="??"

@@ -12,19 +12,20 @@ suite_header "test_shell_wrapper.sh"
 
 TMPDIR="$(mktemp -d)"
 
+# Extract fail_closed, fifo_is_healthy, and write_event from shell-wrapper.sh
+eval "$(sed -n '/^fail_closed()/,/^}/p' "$SCRIPT_DIR/runtime/shell-wrapper.sh")"
+eval "$(sed -n '/^fifo_is_healthy()/,/^}/p' "$SCRIPT_DIR/runtime/shell-wrapper.sh")"
+eval "$(sed -n '/^write_event()/,/^}/p' "$SCRIPT_DIR/runtime/shell-wrapper.sh")"
+
 # --- fail_closed: stderr message + exit ---
 
-# Extract fail_closed from shell-wrapper.sh and test it in isolation
 test_start
+_FC_RC=0
 _FC_OUTPUT="$(
-  FIFO_PATH="/nonexistent"
-  SESSION_ID="test-sess"
-  fail_closed() {
-    local message="$1"
-    echo "[carranca] $message — exiting (fail closed)" >&2
-    exit 1
-  }
-  fail_closed "FIFO is broken" 2>&1
+  setsid bash -c '
+    eval "$(sed -n "/^fail_closed()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+    fail_closed "FIFO is broken" 2>&1
+  '
 )" || _FC_RC=$?
 
 assert_eq "fail_closed exits with code 1" "1" "${_FC_RC:-0}"
@@ -37,22 +38,6 @@ FIFO_DIR="$TMPDIR/fifo-test"
 mkdir -p "$FIFO_DIR"
 FIFO_PATH="$FIFO_DIR/events"
 mkfifo "$FIFO_PATH"
-
-# Source fifo_is_healthy and write_event from shell-wrapper
-eval "$(sed -n '/^fifo_is_healthy()/,/^}/p' "$SCRIPT_DIR/runtime/shell-wrapper.sh")"
-
-write_event() {
-  if ! fifo_is_healthy; then
-    echo "FIFO_UNAVAILABLE" >&2
-    return 1
-  fi
-  printf '%s\n' "$1" > "$FIFO_PATH" 2>/dev/null
-  local rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "FIFO_WRITE_FAILED" >&2
-    return 1
-  fi
-}
 
 # Read from FIFO in background
 cat "$FIFO_PATH" > "$TMPDIR/fifo-received" &
@@ -71,8 +56,56 @@ assert_eq "write_event delivers JSON through FIFO" '{"type":"shell_command","cmd
 
 test_start
 rc=0
-FIFO_PATH="/nonexistent/fifo" write_event '{"type":"test"}' 2>/dev/null || rc=$?
+setsid bash -c '
+  eval "$(sed -n "/^fail_closed()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+  eval "$(sed -n "/^fifo_is_healthy()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+  eval "$(sed -n "/^write_event()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+  FIFO_PATH="/nonexistent/fifo" write_event "{\"type\":\"test\"}" 2>/dev/null
+' || rc=$?
 assert_eq "write_event fails when FIFO missing" "1" "$rc"
+
+# --- write_event: bounded write on readerless FIFO fails closed instead of hanging ---
+
+test_start
+DEAD_FIFO="$TMPDIR/dead-fifo"
+mkfifo "$DEAD_FIFO"
+START_T="$(date +%s)"
+rc=0
+DEAD_OUT="$(
+  setsid bash -c '
+    eval "$(sed -n "/^fail_closed()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+    eval "$(sed -n "/^fifo_is_healthy()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+    eval "$(sed -n "/^write_event()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+    FIFO_PATH="'"$DEAD_FIFO"'" FIFO_WRITE_TIMEOUT=1 write_event "{\"type\":\"test\"}" 2>&1
+  '
+)" || rc=$?
+END_T="$(date +%s)"
+ELAPSED=$((END_T - START_T))
+assert_eq "write_event fails closed on readerless FIFO" "1" "$rc"
+assert_contains "write_event logs timeout/failure message" "FIFO write failed or timed out" "$DEAD_OUT"
+fast_fail=0; [ "$ELAPSED" -le 3 ] && fast_fail=1
+assert_eq "write_event does not block indefinitely on readerless FIFO (${ELAPSED}s)" "1" "$fast_fail"
+
+# --- SIGTERM trap and start_ts in shell-wrapper.sh ---
+
+test_start
+WRAPPER_SRC="$(cat "$SCRIPT_DIR/runtime/shell-wrapper.sh")"
+assert_contains "shell-wrapper traps SIGTERM and SIGINT" "trap 'fail_closed \"Received termination signal\"' SIGTERM SIGINT" "$WRAPPER_SRC"
+assert_contains "shell-wrapper records START_TS before eval" 'START_TS="$(timestamp)"' "$WRAPPER_SRC"
+assert_contains "shell-wrapper emits start_ts in shell_command" '\"start_ts\":\"$START_TS\"' "$WRAPPER_SRC"
+
+# Verify SIGTERM trap invokes fail_closed cleanly
+test_start
+TRAP_RC=0
+TRAP_OUT="$(
+  setsid bash -c '
+    eval "$(sed -n "/^fail_closed()/,/^}/p" "'"$SCRIPT_DIR"'/runtime/shell-wrapper.sh")"
+    trap '\''fail_closed "Received termination signal"'\'' SIGTERM SIGINT
+    kill -TERM $$
+  ' 2>&1
+)" || TRAP_RC=$?
+assert_eq "SIGTERM trap exits with code 1" "1" "$TRAP_RC"
+assert_contains "SIGTERM trap prints termination message" "Received termination signal" "$TRAP_OUT"
 
 # --- FIFO wait loop: timeout behavior ---
 # Test the wait loop logic extracted from shell-wrapper.sh

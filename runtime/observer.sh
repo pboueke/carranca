@@ -18,6 +18,17 @@ timestamp() {
   date -u +%Y-%m-%dT%H:%M:%S.%3NZ
 }
 
+# Bounded FIFO write so observer never blocks indefinitely if logger dies.
+_write_fifo() {
+  local payload="$1"
+  [ -p "$FIFO_PATH" ] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${FIFO_WRITE_TIMEOUT:-5}" bash -c 'printf "%s\n" "$1" > "$2"' _ "$payload" "$FIFO_PATH" 2>/dev/null
+  else
+    printf '%s\n' "$payload" > "$FIFO_PATH" 2>/dev/null
+  fi
+}
+
 # Read the observer authentication token from /state/ (written by logger).
 # This token proves to the logger that events came from the observer, not the agent.
 _read_observer_token() {
@@ -65,19 +76,22 @@ _wait_for_fifo() {
 }
 
 # --- Find agent's host PID ---
-# The agent container ID is written to /state/agent-container-id by run.sh.
+# The agent container ID is written to /state/${SESSION_ID}.agent-container-id by run.sh.
 # We search /proc for a process whose cgroup contains this container ID.
 _find_agent_host_pid() {
-  local id_file="/state/agent-container-id"
+  local scoped_id_file="/state/${SESSION_ID}.agent-container-id"
+  local legacy_id_file="/state/agent-container-id"
   local container_id=""
   local attempts=0
 
   # Wait up to 30s for the container ID file
   while [ "$attempts" -lt 30 ]; do
-    if [ -f "$id_file" ]; then
-      container_id="$(cat "$id_file" 2>/dev/null)"
-      [ -n "$container_id" ] && break
+    if [ -f "$scoped_id_file" ]; then
+      container_id="$(cat "$scoped_id_file" 2>/dev/null)"
+    elif [ -f "$legacy_id_file" ]; then
+      container_id="$(cat "$legacy_id_file" 2>/dev/null)"
     fi
+    [ -n "$container_id" ] && break
     sleep 1
     attempts=$((attempts + 1))
   done
@@ -110,17 +124,20 @@ _find_agent_host_pid() {
   # Fallback: read host PID written by the lifecycle script.
   # This covers rootless Podman on cgroup v2 where /proc/*/cgroup
   # does not contain the container ID.
-  local pid_file="/state/agent-host-pid"
+  local scoped_pid_file="/state/${SESSION_ID}.agent-host-pid"
+  local legacy_pid_file="/state/agent-host-pid"
   local fallback_pid=""
   local fb_attempts=0
   while [ "$fb_attempts" -lt 10 ]; do
-    if [ -f "$pid_file" ]; then
-      fallback_pid="$(cat "$pid_file" 2>/dev/null)"
-      if [ -n "$fallback_pid" ] && [ "$fallback_pid" -gt 0 ] 2>/dev/null && [ -d "/proc/$fallback_pid" ]; then
-        echo "observer: using host PID fallback: $fallback_pid" >&2
-        printf '%s' "$fallback_pid"
-        return 0
-      fi
+    if [ -f "$scoped_pid_file" ]; then
+      fallback_pid="$(cat "$scoped_pid_file" 2>/dev/null)"
+    elif [ -f "$legacy_pid_file" ]; then
+      fallback_pid="$(cat "$legacy_pid_file" 2>/dev/null)"
+    fi
+    if [ -n "$fallback_pid" ] && [ "$fallback_pid" -gt 0 ] 2>/dev/null && [ -d "/proc/$fallback_pid" ]; then
+      echo "observer: using host PID fallback: $fallback_pid" >&2
+      printf '%s' "$fallback_pid"
+      return 0
     fi
     sleep 1
     fb_attempts=$((fb_attempts + 1))
@@ -136,11 +153,11 @@ _start_observer_tracer() {
 
   if ! command -v strace >/dev/null 2>&1; then
     local deg="{\"type\":\"session_event\",\"source\":\"observer\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"event\":\"degraded\",\"reason\":\"strace_unavailable\",\"_observer_token\":\"$OBSERVER_TOKEN\"}"
-    printf '%s\n' "$deg" > "$FIFO_PATH"
+    _write_fifo "$deg" || true
     return
   fi
 
-  strace -f -e trace=execve -e signal=none -qq -p "$agent_pid" 2>&1 | while IFS= read -r line; do
+  strace -f -s 256 -e trace=execve,execveat -e signal=none -qq -p "$agent_pid" 2>&1 | while IFS= read -r line; do
     strace_line_to_event "$line"
   done
 }
@@ -215,7 +232,7 @@ _start_observer_network_monitor() {
 
   if [ ! -r "$net_tcp" ]; then
     local deg="{\"type\":\"session_event\",\"source\":\"observer\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"event\":\"degraded\",\"reason\":\"network_logging_unavailable\",\"_observer_token\":\"$OBSERVER_TOKEN\"}"
-    printf '%s\n' "$deg" > "$FIFO_PATH"
+    _write_fifo "$deg" || true
     return
   fi
 
@@ -235,7 +252,7 @@ _start_observer_network_monitor() {
     if [ -n "$new_conns" ]; then
       while IFS=' ' read -r ip port state; do
         local event="{\"type\":\"network_event\",\"source\":\"observer\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"dest_ip\":\"$(json_escape "$ip")\",\"dest_port\":$port,\"protocol\":\"tcp\",\"state\":\"$(json_escape "$state")\",\"_observer_token\":\"$OBSERVER_TOKEN\"}"
-        printf '%s\n' "$event" > "$FIFO_PATH"
+        _write_fifo "$event" || true
       done <<< "$new_conns"
     fi
     cp "$current_file" "$prev_file"
@@ -258,12 +275,12 @@ _read_observer_token || {
 AGENT_PID=""
 AGENT_PID="$(_find_agent_host_pid)" || {
   DEG="{\"type\":\"session_event\",\"source\":\"observer\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"event\":\"degraded\",\"reason\":\"agent_pid_not_found\",\"_observer_token\":\"$OBSERVER_TOKEN\"}"
-  printf '%s\n' "$DEG" > "$FIFO_PATH"
+  _write_fifo "$DEG" || true
   exit 0
 }
 
 OBSERVER_START="{\"type\":\"session_event\",\"source\":\"observer\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"event\":\"observer_start\",\"agent_pid\":$AGENT_PID,\"_observer_token\":\"$OBSERVER_TOKEN\"}"
-printf '%s\n' "$OBSERVER_START" > "$FIFO_PATH"
+_write_fifo "$OBSERVER_START" || true
 
 TRACER_PID=""
 NETMON_PID=""
@@ -288,6 +305,6 @@ done
 [ -n "$NETMON_PID" ] && kill "$NETMON_PID" 2>/dev/null || true
 
 OBSERVER_STOP="{\"type\":\"session_event\",\"source\":\"observer\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"event\":\"observer_stop\",\"_observer_token\":\"$OBSERVER_TOKEN\"}"
-printf '%s\n' "$OBSERVER_STOP" > "$FIFO_PATH" 2>/dev/null || true
+_write_fifo "$OBSERVER_STOP" || true
 
 exit 0

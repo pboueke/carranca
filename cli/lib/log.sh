@@ -119,6 +119,8 @@ carranca_session_collect_stats() {
   CARRANCA_LOG_NETWORK_EVENTS=0
   CARRANCA_LOG_ACCESS_EVENTS=0
   CARRANCA_LOG_POLICY_EVENTS=0
+  CARRANCA_LOG_INTEGRITY_EVENTS=0
+  CARRANCA_LOG_INVALID_EVENTS=0
   CARRANCA_LOG_FIRST_TS=""
   CARRANCA_LOG_LAST_TS=""
   CARRANCA_LOG_AGENT_NAME=""
@@ -170,15 +172,15 @@ carranca_session_collect_stats() {
           CARRANCA_LOG_PATH_COUNTS["$path"]=$((CARRANCA_LOG_PATH_COUNTS["$path"] + 1))
         fi
         case "$event" in
-          CREATE)
+          CREATE|CREATE,*|MOVED_TO|MOVED_TO,*)
             CARRANCA_LOG_FILES_CREATED=$((CARRANCA_LOG_FILES_CREATED + 1))
             [ -n "$path" ] && CARRANCA_LOG_PATH_CREATE_COUNTS["$path"]=$((CARRANCA_LOG_PATH_CREATE_COUNTS["$path"] + 1))
             ;;
-          MODIFY)
+          MODIFY|MODIFY,*)
             CARRANCA_LOG_FILES_MODIFIED=$((CARRANCA_LOG_FILES_MODIFIED + 1))
             [ -n "$path" ] && CARRANCA_LOG_PATH_MODIFY_COUNTS["$path"]=$((CARRANCA_LOG_PATH_MODIFY_COUNTS["$path"] + 1))
             ;;
-          DELETE)
+          DELETE|DELETE,*|MOVED_FROM|MOVED_FROM,*)
             CARRANCA_LOG_FILES_DELETED=$((CARRANCA_LOG_FILES_DELETED + 1))
             [ -n "$path" ] && CARRANCA_LOG_PATH_DELETE_COUNTS["$path"]=$((CARRANCA_LOG_PATH_DELETE_COUNTS["$path"] + 1))
             ;;
@@ -214,6 +216,8 @@ carranca_session_collect_stats() {
         policy="$(carranca_json_get_string "$line" "policy" || true)"
         [ -n "$policy" ] && CARRANCA_LOG_POLICY_TYPES["$policy"]=1
         ;;
+      integrity_event) CARRANCA_LOG_INTEGRITY_EVENTS=$((CARRANCA_LOG_INTEGRITY_EVENTS + 1)) ;;
+      invalid_event) CARRANCA_LOG_INVALID_EVENTS=$((CARRANCA_LOG_INVALID_EVENTS + 1)) ;;
       session_event)
         ts="$(carranca_json_get_string "$line" "ts")"
         [ -z "$CARRANCA_LOG_FIRST_TS" ] && CARRANCA_LOG_FIRST_TS="$ts"
@@ -267,6 +271,12 @@ carranca_session_print_summary() {
   fi
   if [ "$CARRANCA_LOG_POLICY_EVENTS" -gt 0 ]; then
     echo "  Policy events: $CARRANCA_LOG_POLICY_EVENTS"
+  fi
+  if [ "$CARRANCA_LOG_INTEGRITY_EVENTS" -gt 0 ]; then
+    echo "  Integrity events: $CARRANCA_LOG_INTEGRITY_EVENTS"
+  fi
+  if [ "$CARRANCA_LOG_INVALID_EVENTS" -gt 0 ]; then
+    echo "  Invalid events: $CARRANCA_LOG_INVALID_EVENTS"
   fi
   echo "  Action log: $log_file"
   if [ "$CARRANCA_LOG_TOTAL_CMDS" -eq 0 ] && [ "$CARRANCA_LOG_FILE_EVENTS_TOTAL" -gt 0 ]; then
@@ -402,26 +412,44 @@ carranca_session_verify() {
   fi
 
   hmac_key="$(cat "$key_file")"
+  if [ -z "$hmac_key" ] || ! [[ "$hmac_key" =~ ^[0-9a-fA-F]+$ ]]; then
+    echo "FAIL: HMAC key is empty or invalid hex: $key_file"
+    return 1
+  fi
+
+  local hmac_re=',"hmac":"([^"]*)"}$'
+  local seq_re=',"seq":([0-9]+)}$'
 
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     line_no=$((line_no + 1))
 
-    # Extract hmac field from the line
-    hmac_field="$(carranca_json_get_string "$line" "hmac")"
+    # Extract trailing hmac field and strip only the trailing hmac before }
+    if [[ "$line" =~ $hmac_re ]]; then
+      hmac_field="${BASH_REMATCH[1]}"
+      payload="$(printf '%s' "$line" | sed 's/,"hmac":"[^"]*"}$/}/')"
+    else
+      hmac_field=""
+      payload="$line"
+    fi
 
-    # Strip hmac field from line to get payload for re-computation
-    # The hmac is always the last field before closing brace
-    payload="$(printf '%s' "$line" | sed 's/,"hmac":"[^"]*"//g')"
+    if [[ "$payload" =~ $seq_re ]]; then
+      seq="${BASH_REMATCH[1]}"
+    else
+      seq="$(carranca_json_get_number "$payload" "seq")"
+    fi
+    if [ -z "$seq" ] || ! [[ "$seq" =~ ^[0-9]+$ ]] || [ "$seq" -ne "$line_no" ]; then
+      echo "FAIL: Sequence error at line $line_no (expected seq=$line_no, got seq=${seq:-missing})"
+      errors=$((errors + 1))
+    fi
 
-    seq="$(carranca_json_get_number "$line" "seq")"
     ts="$(carranca_json_get_string "$line" "ts")"
 
     # Recompute HMAC
     local hmac_input="${prev_hmac}|${seq}|${ts}|${payload}"
-    expected_hmac="$(printf '%s' "$hmac_input" | openssl dgst -sha256 -macopt "hexkey:$hmac_key" -hex 2>/dev/null | awk '{print $NF}')"
+    expected_hmac="$(printf '%s' "$hmac_input" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$hmac_key" -hex 2>/dev/null | awk '{print $NF}')"
 
-    if [ "$hmac_field" != "$expected_hmac" ]; then
+    if [ -z "$expected_hmac" ] || [ "$hmac_field" != "$expected_hmac" ]; then
       echo "FAIL: HMAC mismatch at line $line_no (seq=$seq)"
       echo "  expected: $expected_hmac"
       echo "  got:      $hmac_field"
@@ -429,6 +457,11 @@ carranca_session_verify() {
     fi
     prev_hmac="$hmac_field"
   done < "$log_file"
+
+  if [ "$line_no" -eq 0 ]; then
+    echo "FAIL: Log file contains 0 events: $log_file"
+    errors=$((errors + 1))
+  fi
 
   # --- Checksum verification ---
   local checksum_file="${log_file%.jsonl}.checksums"
@@ -438,27 +471,48 @@ carranca_session_verify() {
     local checksum_errors=0
     local log_line expected_hash actual_hash
     local prev_checksum_hash=""
+    local checksum_mode="unknown"
 
     exec 8< "$checksum_file"
     while IFS= read -r log_line; do
       [ -z "$log_line" ] && continue
       checksum_line_no=$((checksum_line_no + 1))
       if IFS= read -r expected_hash <&8; then
-        # Chained checksum: hash includes previous checksum hash (empty for first entry)
-        actual_hash="$(printf '%s' "${prev_checksum_hash}${log_line}" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')"
-        if [ "$actual_hash" != "$expected_hash" ]; then
-          # Fall back to unchained hash for backward compatibility with older sessions
+        if [ "$checksum_mode" = "legacy" ]; then
           local unchained_hash
           unchained_hash="$(printf '%s' "$log_line" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')"
-          if [ "$unchained_hash" = "$expected_hash" ]; then
-            # Older session without chained checksums — reset chain tracking
-            prev_checksum_hash="$expected_hash"
-            continue
+          if [ "$unchained_hash" != "$expected_hash" ]; then
+            echo "FAIL: Checksum mismatch at line $checksum_line_no (seq=$(carranca_json_get_number "$log_line" "seq"))"
+            echo "  expected: $expected_hash"
+            echo "  got:      $unchained_hash"
+            checksum_errors=$((checksum_errors + 1))
           fi
-          echo "FAIL: Checksum mismatch at line $checksum_line_no (seq=$(carranca_json_get_number "$log_line" "seq"))"
-          echo "  expected: $expected_hash"
-          echo "  got:      $actual_hash"
-          checksum_errors=$((checksum_errors + 1))
+        else
+          # Chained checksum: hash includes previous checksum hash (empty for first entry)
+          actual_hash="$(printf '%s' "${prev_checksum_hash}${log_line}" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')"
+          if [ "$actual_hash" = "$expected_hash" ]; then
+            if [ "$checksum_line_no" -gt 1 ]; then
+              checksum_mode="chained"
+            fi
+          elif [ "$checksum_mode" = "unknown" ] && [ "$checksum_line_no" -gt 1 ]; then
+            # Allow legacy unchained mode ONLY on first chained mismatch (line 2) before chained mode is confirmed
+            local unchained_hash
+            unchained_hash="$(printf '%s' "$log_line" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')"
+            if [ "$unchained_hash" = "$expected_hash" ]; then
+              checksum_mode="legacy"
+              echo "WARN: Legacy unchained checksums detected at line $checksum_line_no"
+            else
+              echo "FAIL: Checksum mismatch at line $checksum_line_no (seq=$(carranca_json_get_number "$log_line" "seq"))"
+              echo "  expected: $expected_hash"
+              echo "  got:      $actual_hash"
+              checksum_errors=$((checksum_errors + 1))
+            fi
+          else
+            echo "FAIL: Checksum mismatch at line $checksum_line_no (seq=$(carranca_json_get_number "$log_line" "seq"))"
+            echo "  expected: $expected_hash"
+            echo "  got:      $actual_hash"
+            checksum_errors=$((checksum_errors + 1))
+          fi
         fi
         prev_checksum_hash="$expected_hash"
       else
@@ -466,6 +520,11 @@ carranca_session_verify() {
         checksum_errors=$((checksum_errors + 1))
       fi
     done < "$log_file"
+    local _extra
+    if IFS= read -r _extra <&8; then
+      echo "FAIL: Checksum file has more entries than log (possible log truncation)"
+      checksum_errors=$((checksum_errors + 1))
+    fi
     exec 8<&-
 
     if [ "$checksum_line_no" -ne "$line_no" ]; then
@@ -523,7 +582,7 @@ carranca_session_export() {
   if [ -f "$key_file" ]; then
     local hmac_key
     hmac_key="$(cat "$key_file")"
-    openssl dgst -sha256 -macopt "hexkey:$hmac_key" -hex "$archive_tar" 2>/dev/null \
+    openssl dgst -sha256 -mac HMAC -macopt "hexkey:$hmac_key" -hex "$archive_tar" 2>/dev/null \
       | awk '{print $NF}' > "$sig_file"
   else
     # No HMAC key — write SHA-256 hash as unsigned digest

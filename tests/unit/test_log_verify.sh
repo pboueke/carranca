@@ -33,44 +33,8 @@ HMAC_KEY=""
 # Extract real functions from logger.sh
 eval "$(sed -n '/^compute_hmac()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
 eval "$(sed -n '/^generate_hmac_key()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
-
-# Real write_checksum (file-backed chain state, matching the fix)
-write_checksum() {
-  local line="$1"
-  local prev_checksum
-  prev_checksum="$(cat "$PREV_CHECKSUM_FILE" 2>/dev/null || true)"
-  local hash
-  hash="$(printf '%s' "${prev_checksum}${line}" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')"
-  echo "$hash" > "$PREV_CHECKSUM_FILE"
-  printf '%s\n' "$hash" >> "$CHECKSUM_FILE"
-}
-
-# Real write_log (file-backed HMAC chain state, matching the fix)
-write_log() {
-  local line="$1"
-  {
-    flock 9
-    local seq
-    seq=$(cat "$SEQ_FILE" 2>/dev/null || echo 0)
-    seq=$((seq + 1))
-    echo "$seq" > "$SEQ_FILE"
-    if [[ "$line" != *"}" ]]; then
-      return
-    fi
-    local prev_hmac
-    prev_hmac="$(cat "$PREV_HMAC_FILE" 2>/dev/null || echo 0)"
-    local line_with_seq="${line%\}},\"seq\":$seq}"
-    local ts
-    ts="$(printf '%s' "$line_with_seq" | grep -o '"ts":"[^"]*"' | head -1 | cut -d'"' -f4)"
-    local hmac_input="${prev_hmac}|${seq}|${ts}|${line_with_seq}"
-    local hmac_value
-    hmac_value="$(compute_hmac "$hmac_input")"
-    echo "$hmac_value" > "$PREV_HMAC_FILE"
-    local final_line="${line_with_seq%\}},\"hmac\":\"$hmac_value\"}"
-    printf '%s\n' "$final_line" >> "$LOG_FILE"
-    write_checksum "$final_line"
-  } 9>"$SEQ_LOCK"
-}
+eval "$(sed -n '/^write_checksum()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
+eval "$(sed -n '/^write_log()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
 
 # Initialize state for a fresh session
 init_session() {
@@ -265,6 +229,138 @@ sed -i '2d' "$SESSION_DIR/test-session.checksums"
 
 delete_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || delete_rc=$?
 assert_eq "deleted line fails verification" "1" "$delete_rc"
+
+# ============================================================
+# Test 7: Wrong HMAC key fails verification
+# ============================================================
+echo ""
+echo "--- Wrong HMAC key ---"
+
+init_session
+write_log '{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-25T16:00:00.000Z","session_id":"test-session"}'
+write_log '{"type":"session_event","source":"carranca","event":"stop","ts":"2026-03-25T16:00:01.000Z","session_id":"test-session","exit_code":0}'
+
+cp "$LOG_FILE" "$SESSION_DIR/test-session.jsonl"
+cp "$CHECKSUM_FILE" "$SESSION_DIR/test-session.checksums"
+printf '%s\n' "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" > "$SESSION_DIR/test-session.hmac-key"
+
+wrong_key_out="$(carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" 2>&1 || true)"
+wrong_key_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || wrong_key_rc=$?
+assert_eq "wrong HMAC key fails verification" "1" "$wrong_key_rc"
+assert_contains "wrong HMAC key reports HMAC mismatch" "HMAC mismatch" "$wrong_key_out"
+
+# ============================================================
+# Test 8: Empty HMAC key fails verification
+# ============================================================
+echo ""
+echo "--- Empty HMAC key ---"
+
+: > "$SESSION_DIR/test-session.hmac-key"
+empty_key_out="$(carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" 2>&1 || true)"
+empty_key_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || empty_key_rc=$?
+assert_eq "empty HMAC key fails verification" "1" "$empty_key_rc"
+assert_contains "empty HMAC key reports error" "HMAC key is empty" "$empty_key_out"
+
+# ============================================================
+# Test 9: Truncated log (extra lines in checksums) fails verification
+# ============================================================
+echo ""
+echo "--- Truncated log detection ---"
+
+init_session
+write_log '{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-25T17:00:00.000Z","session_id":"test-session"}'
+write_log '{"type":"file_event","source":"inotifywait","event":"CREATE","ts":"2026-03-25T17:00:01.000Z","path":"/workspace/t.txt","session_id":"test-session"}'
+write_log '{"type":"session_event","source":"carranca","event":"stop","ts":"2026-03-25T17:00:02.000Z","session_id":"test-session","exit_code":0}'
+
+cp "$LOG_FILE" "$SESSION_DIR/test-session.jsonl"
+cp "$CHECKSUM_FILE" "$SESSION_DIR/test-session.checksums"
+cp "$HMAC_KEY_FILE" "$SESSION_DIR/test-session.hmac-key"
+
+# Truncate the last line of jsonl while keeping all 3 checksum lines
+sed -i '$d' "$SESSION_DIR/test-session.jsonl"
+
+trunc_out="$(carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" 2>&1 || true)"
+trunc_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || trunc_rc=$?
+assert_eq "truncated log fails verification" "1" "$trunc_rc"
+assert_contains "truncated log reports extra checksum entries" "Checksum file has more entries than log" "$trunc_out"
+
+# ============================================================
+# Test 10: Empty log (0 events) fails verification
+# ============================================================
+echo ""
+echo "--- Empty log detection ---"
+
+init_session
+: > "$SESSION_DIR/test-session.jsonl"
+: > "$SESSION_DIR/test-session.checksums"
+cp "$HMAC_KEY_FILE" "$SESSION_DIR/test-session.hmac-key"
+
+empty_log_out="$(carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" 2>&1 || true)"
+empty_log_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || empty_log_rc=$?
+assert_eq "empty log fails verification" "1" "$empty_log_rc"
+assert_contains "empty log reports 0 events" "0 events" "$empty_log_out"
+
+# ============================================================
+# Test 11: Non-monotonic / gap seq fails verification
+# ============================================================
+echo ""
+echo "--- Non-monotonic seq detection ---"
+
+init_session
+write_log '{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-25T18:00:00.000Z","session_id":"test-session"}'
+# Force a seq gap (1 -> 3) with a valid HMAC and chained checksum
+echo "2" > "$SEQ_FILE"
+write_log '{"type":"session_event","source":"carranca","event":"stop","ts":"2026-03-25T18:00:01.000Z","session_id":"test-session","exit_code":0}'
+
+cp "$LOG_FILE" "$SESSION_DIR/test-session.jsonl"
+cp "$CHECKSUM_FILE" "$SESSION_DIR/test-session.checksums"
+cp "$HMAC_KEY_FILE" "$SESSION_DIR/test-session.hmac-key"
+
+seq_gap_out="$(carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" 2>&1 || true)"
+seq_gap_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || seq_gap_rc=$?
+assert_eq "seq gap fails verification" "1" "$seq_gap_rc"
+assert_contains "seq gap reports sequence error" "Sequence error at line 2" "$seq_gap_out"
+
+# ============================================================
+# Test 12: Payload containing embedded ,"hmac":"fake" passes verification
+# ============================================================
+echo ""
+echo "--- Embedded hmac string in payload ---"
+
+init_session
+write_log '{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-25T19:00:00.000Z","session_id":"test-session"}'
+write_log '{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-25T19:00:01.000Z","command":"echo ,\"hmac\":\"fake\"","meta":{"a":1,"hmac":"fake"},"exit_code":0,"duration_ms":2,"cwd":"/workspace","session_id":"test-session"}'
+write_log '{"type":"session_event","source":"carranca","event":"stop","ts":"2026-03-25T19:00:02.000Z","session_id":"test-session","exit_code":0}'
+
+embed_out="$(run_verify)"
+embed_rc=0; run_verify >/dev/null 2>&1 || embed_rc=$?
+assert_eq "payload with embedded hmac string verifies OK" "0" "$embed_rc"
+assert_contains "embedded hmac verify reports 3 events" "3 events verified" "$embed_out"
+
+# ============================================================
+# Test 13: Mid-stream unchained checksum downgrade fails verification
+# ============================================================
+echo ""
+echo "--- Mid-stream checksum downgrade detection ---"
+
+init_session
+write_log '{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-25T20:00:00.000Z","session_id":"test-session"}'
+write_log '{"type":"file_event","source":"inotifywait","event":"CREATE","ts":"2026-03-25T20:00:01.000Z","path":"/workspace/m.txt","session_id":"test-session"}'
+write_log '{"type":"session_event","source":"carranca","event":"stop","ts":"2026-03-25T20:00:02.000Z","session_id":"test-session","exit_code":0}'
+
+cp "$LOG_FILE" "$SESSION_DIR/test-session.jsonl"
+cp "$CHECKSUM_FILE" "$SESSION_DIR/test-session.checksums"
+cp "$HMAC_KEY_FILE" "$SESSION_DIR/test-session.hmac-key"
+
+# Replace line 3 checksum with an UNCHAINED hash of line 3 (simulating mid-stream downgrade)
+line3="$(sed -n '3p' "$SESSION_DIR/test-session.jsonl")"
+unchained_line3_hash="$(printf '%s' "$line3" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')"
+sed -i "3s/.*/$unchained_line3_hash/" "$SESSION_DIR/test-session.checksums"
+
+downgrade_out="$(carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" 2>&1 || true)"
+downgrade_rc=0; carranca_session_verify "$SESSION_DIR/test-session.jsonl" "$STATE_BASE" >/dev/null 2>&1 || downgrade_rc=$?
+assert_eq "mid-stream unchained checksum downgrade fails verification" "1" "$downgrade_rc"
+assert_contains "mid-stream downgrade reports Checksum mismatch at line 3" "Checksum mismatch at line 3" "$downgrade_out"
 
 echo ""
 print_results

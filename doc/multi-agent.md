@@ -55,7 +55,10 @@ stages:
 
 - `carry` (default): the next agent's workspace starts from the
   previous agent's final state. This is useful for code generation
-  followed by review — the reviewer sees the coder's changes.
+  followed by review — the reviewer sees the coder's changes. When the pipeline
+  succeeds (exit 0), changes from the final stage are synced back to the host
+  workspace (excluding `.carranca/` and config files); on abort or failure, the
+  host workspace is left untouched.
 - `discard`: each agent starts from the original workspace. Useful for
   independent tasks like parallel linting and testing.
 
@@ -86,10 +89,10 @@ A multi-agent session produces:
 
 ```
 ~/.local/state/carranca/sessions/<repo-id>/
-  <session-id>.orchestrator.jsonl   # Orchestration events
-  <session-id>.jsonl                # Per-agent session log
-  <session-id>.hmac-key             # Per-agent HMAC key
-  <session-id>.checksums            # Per-agent checksums
+  <session-id>.orchestrator.jsonl      # Orchestration events
+  <session-id>-<agent>.jsonl           # Per-agent session log
+  <session-id>-<agent>.hmac-key        # Per-agent HMAC key
+  <session-id>-<agent>.checksums       # Per-agent checksums
 ```
 
 The orchestrator log records:

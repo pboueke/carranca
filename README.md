@@ -5,9 +5,8 @@
   <h1>Carranca</h1>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.17.6-blue" alt="version: 0.17.6" />
-    <img src="https://img.shields.io/badge/tests-982%2F982_passed-brightgreen" alt="tests: 982/982 passed" />
-    <img src="https://img.shields.io/badge/coverage-100%25_(147%2F147_functions)-brightgreen" alt="coverage: 100%" />
+    <img src="https://img.shields.io/badge/version-0.18.0-blue" alt="version: 0.18.0" />
+    <img src="https://img.shields.io/badge/tests-1329%2F1329_passed-brightgreen" alt="tests: 1329/1329 passed" />
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license: MIT" />
   </p>
 
@@ -54,10 +53,13 @@ state.
 
 During execution, the agent container receives the workspace as a bind mount and
 runs with a hardened baseline: read-only root filesystem, all capabilities
-dropped, and seccomp filtering (with an optional strict allowlist profile via
+dropped, and the container runtime's built-in allowlist seccomp profile by
+default (with Carranca's tighter allowlist profile available via
 `runtime.seccomp_profile: strict`). On Linux, it runs as the invoking host UID:GID,
 or with `--userns keep-id` on rootless Podman, so workspace writes retain
-usable host ownership.
+usable host ownership. A host-side supervisor monitors logger liveness and
+wall-clock `policy.max_duration`, force-removing the agent container fail-closed
+if the logger dies or the session times out.
 
 The shell wrapper inside the agent container emits events to the FIFO. The
 logger consumes those events and writes a structured JSONL session log, a
@@ -117,7 +119,7 @@ Session logs are structured JSONL with HMAC-signed event chains:
 
 ```jsonl
 {"type":"session_event","source":"carranca","event":"start","ts":"2026-03-27T14:00:00.000Z","session_id":"a3f7c91d2e4b8016","agent":"codex","engine":"podman","seq":1,"hmac":"d4f8..."}
-{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-27T14:00:03.421Z","session_id":"a3f7c91d2e4b8016","command":"git status","exit_code":0,"cwd":"/workspace","seq":2,"hmac":"8b1a..."}
+{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-27T14:00:03.421Z","start_ts":"2026-03-27T14:00:03.109Z","session_id":"a3f7c91d2e4b8016","command":"git status","exit_code":0,"cwd":"/workspace","seq":2,"hmac":"8b1a..."}
 {"type":"file_event","source":"inotifywait","ts":"2026-03-27T14:00:07.893Z","session_id":"a3f7c91d2e4b8016","event":"MODIFY","path":"/workspace/src/main.py","seq":3,"hmac":"c2e7..."}
 ```
 

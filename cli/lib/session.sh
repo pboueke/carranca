@@ -73,6 +73,7 @@ carranca_session_global_active_ids() {
 
 carranca_session_stop() {
   local session_id="$1"
+  local state_dir="${2:-}"
   local prefix
   prefix="$(carranca_session_prefix "$session_id")"
 
@@ -82,7 +83,10 @@ carranca_session_stop() {
     [ -z "$container" ] && continue
     case "$container" in
       *-logger) carranca_runtime_stop -t 5 "$container" 2>/dev/null || true ;;
-      *) carranca_runtime_rm -f "$container" 2>/dev/null || true ;;
+      *)
+        carranca_runtime_call kill "$container" 2>/dev/null || true
+        carranca_runtime_rm -f "$container" 2>/dev/null || true
+        ;;
     esac
   done < <(carranca_runtime_ps -a --format '{{.Names}}' 2>/dev/null | grep "^${prefix}-" || true)
 
@@ -105,4 +109,27 @@ carranca_session_stop() {
     [ -z "$image" ] && continue
     carranca_runtime_rmi "$image" 2>/dev/null || true
   done < <(carranca_runtime_call images --format '{{.Repository}}' 2>/dev/null | grep "^${prefix}-" || true)
+
+  # Clean up temporary session state artifacts
+  if [ -n "$state_dir" ] && [ -d "$state_dir" ]; then
+    rm -rf "$state_dir/${session_id}.carranca-overlay"
+    local artifact
+    for artifact in \
+      "$state_dir/${session_id}-"*.carranca-overlay \
+      "$state_dir/${session_id}-"*.agent-container-id \
+      "$state_dir/${session_id}-"*.agent-host-pid \
+      "$state_dir/${session_id}-"*.observer-token \
+      "$state_dir/.${session_id}-"*.host-*; do
+      [ -e "$artifact" ] || continue
+      rm -rf "$artifact"
+    done
+    rm -f \
+      "$state_dir/${session_id}.observer-token" \
+      "$state_dir/${session_id}.agent-container-id" \
+      "$state_dir/${session_id}.agent-host-pid" \
+      "$state_dir/.${session_id}.host-timeout" \
+      "$state_dir/.${session_id}.host-logger-lost" \
+      "$state_dir/agent-container-id" \
+      "$state_dir/agent-host-pid"
+  fi
 }

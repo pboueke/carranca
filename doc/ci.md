@@ -175,7 +175,7 @@ runtime:
     default: deny
     allow:
       - "registry.npmjs.org:443"
-      - "*.anthropic.com:443"
+      - "api.anthropic.com:443"
 ```
 
 This ensures the agent cannot run indefinitely, consume unbounded

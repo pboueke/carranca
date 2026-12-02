@@ -4,10 +4,31 @@
 # Writes policy_event entries to the FIFO for session logging.
 set -uo pipefail
 
-FIFO_PATH="/fifo/events"
+FIFO_PATH="${FIFO_PATH:-/fifo/events}"
 SESSION_ID="${SESSION_ID:-unknown}"
 POLICY_DOCS_BEFORE_CODE="${POLICY_DOCS_BEFORE_CODE:-off}"
 POLICY_TESTS_BEFORE_IMPL="${POLICY_TESTS_BEFORE_IMPL:-off}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/../lib/json.sh" ]; then
+  # shellcheck source=../lib/json.sh
+  source "$SCRIPT_DIR/../lib/json.sh"
+elif [ -f "/usr/local/bin/lib/json.sh" ]; then
+  # shellcheck source=/dev/null
+  source "/usr/local/bin/lib/json.sh"
+else
+  json_escape() {
+    local input="$1"
+    local result
+    result="$(printf '%s' "$input" | sed \
+      -e 's/\\/\\\\/g' \
+      -e 's/"/\\"/g' \
+      -e 's/\t/\\t/g')"
+    result="${result//$'\n'/\\n}"
+    result="${result//$'\r'/\\r}"
+    printf '%s' "$result"
+  }
+fi
 
 timestamp() {
   date -u +%Y-%m-%dT%H:%M:%S.%3NZ
@@ -15,14 +36,27 @@ timestamp() {
 
 write_policy_event() {
   local policy="$1" action="$2" detail="$3"
-  local event="{\"type\":\"policy_event\",\"source\":\"pre-commit-hook\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"policy\":\"$policy\",\"action\":\"$action\",\"detail\":\"$detail\"}"
+  local escaped_detail escaped_session escaped_policy escaped_action
+  escaped_detail="$(json_escape "$detail")"
+  escaped_session="$(json_escape "$SESSION_ID")"
+  escaped_policy="$(json_escape "$policy")"
+  escaped_action="$(json_escape "$action")"
+  local event="{\"type\":\"policy_event\",\"source\":\"pre-commit-hook\",\"ts\":\"$(timestamp)\",\"session_id\":\"$escaped_session\",\"policy\":\"$escaped_policy\",\"action\":\"$escaped_action\",\"detail\":\"$escaped_detail\"}"
   if [ -p "$FIFO_PATH" ] && [ -w "$FIFO_PATH" ]; then
-    printf '%s\n' "$event" > "$FIFO_PATH"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout "${FIFO_WRITE_TIMEOUT:-5}" bash -c 'printf "%s\n" "$1" > "$2"' _ "$event" "$FIFO_PATH" 2>/dev/null || true
+    else
+      printf '%s\n' "$event" > "$FIFO_PATH" 2>/dev/null || true
+    fi
   fi
 }
 
-# Get staged files
-STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)"
+# Get staged files (NUL-delimited so filenames with quotes/spaces are unmangled)
+STAGED_FILES="$(
+  while IFS= read -r -d '' file; do
+    [ -n "$file" ] && printf '%s\n' "$file"
+  done < <(git diff --cached --name-only --diff-filter=ACMR -z 2>/dev/null || true)
+)"
 [ -z "$STAGED_FILES" ] && exit 0
 
 # --- docs_before_code check ---
@@ -33,15 +67,15 @@ if [ "$POLICY_DOCS_BEFORE_CODE" = "warn" ] || [ "$POLICY_DOCS_BEFORE_CODE" = "en
 
   while IFS= read -r file; do
     case "$file" in
+      *.md|README*|docs/*|doc/*|*/docs/*|*/doc/*)
+        has_docs=true ;;
       *.py|*.js|*.ts|*.tsx|*.jsx|*.go|*.rs|*.sh|*.java|*.rb|*.c|*.cpp|*.h|*.hpp|*.cs|*.swift|*.kt)
         has_code=true ;;
-      *.md|README*|docs/*|doc/*)
-        has_docs=true ;;
     esac
   done <<< "$STAGED_FILES"
 
   if [ "$has_code" = true ] && [ "$has_docs" = false ]; then
-    code_files="$(echo "$STAGED_FILES" | grep -E '\.(py|js|ts|tsx|jsx|go|rs|sh|java|rb|c|cpp|h|hpp|cs|swift|kt)$' | head -3 | tr '\n' ', ' | sed 's/,$//')"
+    code_files="$(printf '%s\n' "$STAGED_FILES" | grep -E '\.(py|js|ts|tsx|jsx|go|rs|sh|java|rb|c|cpp|h|hpp|cs|swift|kt)$' | head -3 | paste -sd ',' | sed 's/,/, /g')"
     if [ "$POLICY_DOCS_BEFORE_CODE" = "enforce" ]; then
       write_policy_event "docs_before_code" "blocked" "commit modifies $code_files without documentation changes"
       echo "carranca: docs_before_code policy violation — commit blocked"
@@ -62,12 +96,12 @@ if [ "$POLICY_TESTS_BEFORE_IMPL" = "warn" ] || [ "$POLICY_TESTS_BEFORE_IMPL" = "
 
   while IFS= read -r file; do
     case "$file" in
-      test_*|*_test.*|*.test.*|*.spec.*|tests/*|test/*)
+      test_*|*_test.*|*.test.*|*.spec.*|tests/*|test/*|*/tests/*|*/test/*|*/test_*)
         has_tests=true ;;
       *.py|*.js|*.ts|*.tsx|*.jsx|*.go|*.rs|*.sh|*.java|*.rb|*.c|*.cpp|*.h|*.hpp|*.cs|*.swift|*.kt)
         # Only count as impl if not already a test file
         case "$file" in
-          test_*|*_test.*|*.test.*|*.spec.*|tests/*|test/*) ;;
+          test_*|*_test.*|*.test.*|*.spec.*|tests/*|test/*|*/tests/*|*/test/*|*/test_*) ;;
           *) has_impl=true ;;
         esac
         ;;
@@ -75,7 +109,7 @@ if [ "$POLICY_TESTS_BEFORE_IMPL" = "warn" ] || [ "$POLICY_TESTS_BEFORE_IMPL" = "
   done <<< "$STAGED_FILES"
 
   if [ "$has_impl" = true ] && [ "$has_tests" = false ]; then
-    impl_files="$(echo "$STAGED_FILES" | grep -E '\.(py|js|ts|tsx|jsx|go|rs|sh|java|rb|c|cpp|h|hpp|cs|swift|kt)$' | grep -vE '(test_|_test\.|\.test\.|\.spec\.|^tests/|^test/)' | head -3 | tr '\n' ', ' | sed 's/,$//')"
+    impl_files="$(printf '%s\n' "$STAGED_FILES" | grep -E '\.(py|js|ts|tsx|jsx|go|rs|sh|java|rb|c|cpp|h|hpp|cs|swift|kt)$' | grep -vE '((^|/)test_|_test\.|\.test\.|\.spec\.|(^|/)tests/|(^|/)test/)' | head -3 | paste -sd ',' | sed 's/,/, /g')"
     if [ "$POLICY_TESTS_BEFORE_IMPL" = "enforce" ]; then
       write_policy_event "tests_before_impl" "blocked" "commit modifies $impl_files without test changes"
       echo "carranca: tests_before_impl policy violation — commit blocked"

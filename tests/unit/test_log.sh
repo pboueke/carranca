@@ -120,8 +120,49 @@ assert_contains "summary includes watched path events" "Watched path events: 2" 
 
 carranca_session_collect_stats "$LOG_DIR/22222222.jsonl"
 assert_eq "no watched events in normal session" "0" "$CARRANCA_LOG_WATCHED_EVENTS"
+assert_eq "no integrity events in normal session" "0" "$CARRANCA_LOG_INTEGRITY_EVENTS"
+assert_eq "no invalid events in normal session" "0" "$CARRANCA_LOG_INVALID_EVENTS"
 no_watched_summary="$(carranca_session_print_summary "$LOG_DIR/22222222.jsonl")"
 assert_not_contains "summary hides watched line when no watched events" "Watched path events" "$no_watched_summary"
+assert_not_contains "summary hides integrity line when 0" "Integrity events" "$no_watched_summary"
+assert_not_contains "summary hides invalid line when 0" "Invalid events" "$no_watched_summary"
+
+cat > "$LOG_DIR/66666666.jsonl" <<'EOF'
+{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-22T00:00:50Z","session_id":"66666666"}
+{"type":"integrity_event","source":"carranca","ts":"2026-03-22T00:00:51Z","session_id":"66666666","reason":"seq_injection_attempt"}
+{"type":"integrity_event","source":"carranca","ts":"2026-03-22T00:00:52Z","session_id":"66666666","reason":"source_impersonation"}
+{"type":"invalid_event","source":"fifo","ts":"2026-03-22T00:00:53Z","session_id":"66666666","raw":"bad"}
+{"type":"session_event","source":"carranca","event":"logger_stop","ts":"2026-03-22T00:00:54Z","session_id":"66666666"}
+EOF
+
+carranca_session_collect_stats "$LOG_DIR/66666666.jsonl"
+assert_eq "integrity events count is correct" "2" "$CARRANCA_LOG_INTEGRITY_EVENTS"
+assert_eq "invalid events count is correct" "1" "$CARRANCA_LOG_INVALID_EVENTS"
+integrity_summary="$(carranca_session_print_summary "$LOG_DIR/66666666.jsonl")"
+assert_contains "summary prints integrity events" "Integrity events: 2" "$integrity_summary"
+assert_contains "summary prints invalid events" "Invalid events: 1" "$integrity_summary"
+
+# Test: ISDIR and MOVED_TO/MOVED_FROM normalization
+cat > "$LOG_DIR/77777777.jsonl" <<'EOF'
+{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-22T00:01:00Z","session_id":"77777777"}
+{"type":"file_event","event":"CREATE,ISDIR","ts":"2026-03-22T00:01:01Z","session_id":"77777777","path":"/workspace/newdir"}
+{"type":"file_event","event":"MOVED_TO","ts":"2026-03-22T00:01:02Z","session_id":"77777777","path":"/workspace/renamed.txt"}
+{"type":"file_event","event":"MOVED_TO,ISDIR","ts":"2026-03-22T00:01:03Z","session_id":"77777777","path":"/workspace/moveddir"}
+{"type":"file_event","event":"MODIFY,ISDIR","ts":"2026-03-22T00:01:04Z","session_id":"77777777","path":"/workspace/newdir"}
+{"type":"file_event","event":"DELETE,ISDIR","ts":"2026-03-22T00:01:05Z","session_id":"77777777","path":"/workspace/olddir"}
+{"type":"file_event","event":"MOVED_FROM","ts":"2026-03-22T00:01:06Z","session_id":"77777777","path":"/workspace/oldname.txt"}
+{"type":"file_event","event":"MOVED_FROM,ISDIR","ts":"2026-03-22T00:01:07Z","session_id":"77777777","path":"/workspace/oldmoveddir"}
+{"type":"session_event","source":"carranca","event":"logger_stop","ts":"2026-03-22T00:01:08Z","session_id":"77777777"}
+EOF
+
+carranca_session_collect_stats "$LOG_DIR/77777777.jsonl"
+assert_eq "ISDIR/MOVED_TO counted as created" "3" "$CARRANCA_LOG_FILES_CREATED"
+assert_eq "MODIFY,ISDIR counted as modified" "1" "$CARRANCA_LOG_FILES_MODIFIED"
+assert_eq "ISDIR/MOVED_FROM counted as deleted" "3" "$CARRANCA_LOG_FILES_DELETED"
+assert_eq "total file events includes normalized events" "7" "$CARRANCA_LOG_FILE_EVENTS_TOTAL"
+assert_eq "CREATE,ISDIR increments per-path create count" "1" "${CARRANCA_LOG_PATH_CREATE_COUNTS[/workspace/newdir]}"
+assert_eq "MOVED_TO increments per-path create count" "1" "${CARRANCA_LOG_PATH_CREATE_COUNTS[/workspace/renamed.txt]}"
+assert_eq "MOVED_FROM increments per-path delete count" "1" "${CARRANCA_LOG_PATH_DELETE_COUNTS[/workspace/oldname.txt]}"
 
 # Test print_top_paths with limit=0 (show all)
 carranca_session_collect_stats "$LOG_DIR/22222222.jsonl"

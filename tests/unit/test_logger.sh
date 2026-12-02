@@ -182,6 +182,111 @@ assert_eq "_constant_time_compare different lengths" "1" "$result"
 _constant_time_compare "" ""
 assert_eq "_constant_time_compare empty strings" "0" "$?"
 
+# --- Test _start_inotifywait events and _start_execve_tracer flags ---
+
+echo ""
+echo "--- inotifywait & execve tracer config ---"
+
+INOTIFY_SRC="$(sed -n '/^_start_inotifywait()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
+TRACER_SRC="$(sed -n '/^_start_execve_tracer()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
+assert_contains "_start_inotifywait monitors moved_to,moved_from" "create,modify,delete,moved_to,moved_from" "$INOTIFY_SRC"
+rc=0; grep -Fq 'TRACER_PID_FILE="/tmp/carranca-tracer.pid"' "$SCRIPT_DIR/runtime/logger.sh" || rc=$?
+assert_eq "logger.sh defines TRACER_PID_FILE" "0" "$rc"
+assert_contains "_start_execve_tracer writes TRACER_PID_FILE" 'TRACER_PID_FILE' "$TRACER_SRC"
+assert_contains "_start_execve_tracer traces execve,execveat with -s 256" "-s 256 -e trace=execve,execveat" "$TRACER_SRC"
+
+# --- Test _is_descendant_of ---
+
+echo ""
+echo "--- _is_descendant_of ---"
+
+eval "$(sed -n '/^_is_descendant_of()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
+
+rc=0; _is_descendant_of "$$" "$$" || rc=$?
+assert_eq "_is_descendant_of returns 0 for self" "0" "$rc"
+
+# Spawn a child -> grandchild chain (; true prevents tail-call exec optimization)
+bash -c 'bash -c "sleep 2; true"; true' &
+CHILD_PID=$!
+sleep 0.1
+GRANDCHILD_PID="$(pgrep -P "$CHILD_PID" | head -1 || true)"
+rc=0; [ -n "$GRANDCHILD_PID" ] && _is_descendant_of "$GRANDCHILD_PID" "$$" || rc=$?
+assert_eq "_is_descendant_of returns 0 for grandchild" "0" "$rc"
+kill "$GRANDCHILD_PID" "$CHILD_PID" 2>/dev/null || true
+wait "$CHILD_PID" 2>/dev/null || true
+
+if [ "$$" -ne 1 ]; then
+  rc=0; _is_descendant_of 1 "$$" || rc=$?
+  assert_eq "_is_descendant_of returns 1 for PID 1" "1" "$rc"
+fi
+
+# --- Test rewritten _cross_reference_events ---
+
+echo ""
+echo "--- _cross_reference_events (window-based O(N+M)) ---"
+
+timestamp() {
+  date -u +%Y-%m-%dT%H:%M:%S.%3NZ
+}
+
+SESSION_ID="xref-test"
+INDEPENDENT_OBSERVER="true"
+eval "$(sed -n '/^_cross_reference_events()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
+
+# Case 1: 10-second shell_command with start_ts and multiple subprocess execve_events inside window -> 0 false positives
+> "$LOG_FILE"
+echo "0" > "$SEQ_FILE"
+write_log '{"type":"shell_command","source":"shell-wrapper","ts":"2026-06-01T12:00:10.000Z","start_ts":"2026-06-01T12:00:00.000Z","session_id":"xref-test","command":"npm test"}'
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:01.000Z","session_id":"xref-test","pid":10,"binary":"/usr/bin/npm"}'
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:05.000Z","session_id":"xref-test","pid":11,"binary":"/usr/bin/node"}'
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:09.000Z","session_id":"xref-test","pid":12,"binary":"/usr/bin/jest"}'
+# shell-wrapper internal helpers outside command window should also be ignored
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:30.000Z","session_id":"xref-test","pid":13,"binary":"/bin/sleep"}'
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:30.000Z","session_id":"xref-test","pid":14,"binary":"/bin/date"}'
+
+_cross_reference_events
+icount="$(grep -c '"type":"integrity_event"' "$LOG_FILE" || true)"
+assert_eq "10s command with multiple execve and internal wrapper calls produces 0 integrity events" "0" "$icount"
+
+# Case 2: execve_event outside all command windows is flagged
+> "$LOG_FILE"
+echo "0" > "$SEQ_FILE"
+write_log '{"type":"shell_command","source":"shell-wrapper","ts":"2026-06-01T12:00:10.000Z","start_ts":"2026-06-01T12:00:00.000Z","session_id":"xref-test","command":"ls"}'
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:02.000Z","session_id":"xref-test","pid":10,"binary":"/usr/bin/ls"}'
+write_log '{"type":"execve_event","source":"observer","ts":"2026-06-01T12:00:45.000Z","session_id":"xref-test","pid":99,"binary":"/usr/bin/curl"}'
+
+_cross_reference_events
+content="$(cat "$LOG_FILE")"
+assert_contains "execve outside command window is flagged" '"reason":"unmatched_execve_activity"' "$content"
+assert_not_contains "matched command is not flagged as missing execve" '"reason":"shell_command_without_execve"' "$content"
+
+# Case 3: forged shell_command with no execve in window is flagged
+> "$LOG_FILE"
+echo "0" > "$SEQ_FILE"
+write_log '{"type":"shell_command","source":"shell-wrapper","ts":"2026-06-01T12:00:10.000Z","start_ts":"2026-06-01T12:00:00.000Z","session_id":"xref-test","command":"forged"}'
+
+_cross_reference_events
+content="$(cat "$LOG_FILE")"
+assert_contains "forged shell_command with no execve is flagged" '"reason":"shell_command_without_execve"' "$content"
+
+# Case 4: performance check on 1000 events (500 commands + 500 execve)
+> "$LOG_FILE"
+echo "0" > "$SEQ_FILE"
+awk 'BEGIN {
+  for (i = 0; i < 500; i++) {
+    printf "{\"type\":\"shell_command\",\"ts\":\"2026-06-01T12:%02d:%02d.000Z\",\"start_ts\":\"2026-06-01T12:%02d:%02d.000Z\"}\n", int(i/60), i%60, int(i/60), i%60
+    printf "{\"type\":\"execve_event\",\"ts\":\"2026-06-01T12:%02d:%02d.000Z\",\"binary\":\"/bin/echo\"}\n", int(i/60), i%60
+  }
+}' > "$LOG_FILE"
+t0="$(date +%s%3N)"
+_cross_reference_events
+t1="$(date +%s%3N)"
+elapsed_ms=$((t1 - t0))
+icount="$(grep -c '"type":"integrity_event"' "$LOG_FILE" || true)"
+assert_eq "1000 matched events produce 0 integrity events" "0" "$icount"
+fast_ok=0; [ "$elapsed_ms" -lt 200 ] && fast_ok=1
+assert_eq "1000-event cross-reference completes fast (${elapsed_ms}ms < 200ms)" "1" "$fast_ok"
+
 rm -rf "$TMPDIR"
 
 echo ""

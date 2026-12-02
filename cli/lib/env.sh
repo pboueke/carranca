@@ -66,12 +66,15 @@ carranca_env_parse_file() {
   done < "$file"
 }
 
-# Build container -e flags from the environment config section.
-# Reads from config file and outputs docker/podman -e flags.
-# Usage: carranca_env_build_flags [config_file]
-# Output: string of -e KEY=VALUE flags (empty if no env vars configured)
-carranca_env_build_flags() {
+# Global array populated by carranca_env_build_flags_array
+CARRANCA_ENV_FLAGS_ARR=()
+
+# Populate global array CARRANCA_ENV_FLAGS_ARR with separate '-e' and 'KEY=VALUE' elements.
+# Passing elements via an array prevents word-splitting, globbing, and flag injection.
+# Usage: carranca_env_build_flags_array [config_file]
+carranca_env_build_flags_array() {
   local file="${1:-$CARRANCA_CONFIG_FILE}"
+  CARRANCA_ENV_FLAGS_ARR=()
 
   # Use associative array to track vars (last wins for duplicates)
   declare -A env_vars=()
@@ -137,6 +140,7 @@ carranca_env_build_flags() {
       local val="${kv#*:}"
       # Strip leading whitespace from value
       val="${val#"${val%%[![:space:]]*}"}"
+      val="$(carranca_config_strip_value "$val")"
       key="${key#"${key%%[![:space:]]*}"}"
       key="${key%"${key##*[![:space:]]}"}"
       if [ -z "$key" ] || [ -z "$val" ]; then
@@ -160,11 +164,26 @@ carranca_env_build_flags() {
     ' "$file")
   fi
 
-  # Build -e flags
-  local flags=""
+  # Build -e flag pairs as discrete array elements
   local key
   for key in "${!env_vars[@]}"; do
-    flags="$flags -e $key=${env_vars[$key]}"
+    CARRANCA_ENV_FLAGS_ARR+=(-e "$key=${env_vars[$key]}")
+  done
+}
+
+# Build container -e flags from the environment config section.
+# Legacy string helper; prefer carranca_env_build_flags_array for safe array expansion.
+# Usage: carranca_env_build_flags [config_file]
+# Output: string of -e KEY=VALUE flags (empty if no env vars configured)
+carranca_env_build_flags() {
+  local file="${1:-$CARRANCA_CONFIG_FILE}"
+  local -a CARRANCA_ENV_FLAGS_ARR=()
+  carranca_env_build_flags_array "$file" || return 1
+
+  local flags=""
+  local item
+  for item in "${CARRANCA_ENV_FLAGS_ARR[@]}"; do
+    flags="$flags $item"
   done
 
   printf '%s' "$flags"

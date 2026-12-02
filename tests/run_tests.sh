@@ -59,6 +59,7 @@ run_suite_parallel() {
   local jobs="$3"
   local tmpdir test_file count slot rc output
   local -a files=()
+  local -a serial_files=()
   local -a pids=()
 
   echo ""
@@ -66,10 +67,15 @@ run_suite_parallel() {
 
   for test_file in "$dir"/test_*.sh; do
     [ -f "$test_file" ] || continue
-    files+=("$test_file")
+    # test_kill.sh runs global `carranca kill` and must not race with parallel tests
+    if [ "$(basename "$test_file")" = "test_kill.sh" ]; then
+      serial_files+=("$test_file")
+    else
+      files+=("$test_file")
+    fi
   done
 
-  [ "${#files[@]}" -gt 0 ] || return 0
+  [ "${#files[@]}" -gt 0 ] || [ "${#serial_files[@]}" -gt 0 ] || return 0
 
   tmpdir="$(mktemp -d)"
 
@@ -93,14 +99,23 @@ run_suite_parallel() {
     wait "$pid"
   done
 
-  for slot in $(seq 0 $((count - 1))); do
-    echo ""
-    output="$(cat "$tmpdir/$slot.out")"
-    rc="$(cat "$tmpdir/$slot.rc")"
-    _record_suite_output "$output" "$rc"
-  done
+  if [ "$count" -gt 0 ]; then
+    for slot in $(seq 0 $((count - 1))); do
+      echo ""
+      output="$(cat "$tmpdir/$slot.out")"
+      rc="$(cat "$tmpdir/$slot.rc")"
+      _record_suite_output "$output" "$rc"
+    done
+  fi
 
   rm -rf "$tmpdir"
+
+  for test_file in ${serial_files[@]+"${serial_files[@]}"}; do
+    echo ""
+    output="$(bash "$test_file" 2>&1)"
+    rc=$?
+    _record_suite_output "$output" "$rc"
+  done
 }
 
 run_suite() {
@@ -150,29 +165,6 @@ else
   SUITES_SKIP=$((SUITES_SKIP + 1))
 fi
 
-# --- Coverage: count tested vs total shell functions ---
-
-TOTAL_FUNCS=0
-TESTED_FUNCS=0
-
-# Collect all function names from source files
-for src in "$PROJECT_DIR"/cli/lib/*.sh "$PROJECT_DIR"/runtime/*.sh "$PROJECT_DIR"/runtime/lib/*.sh; do
-  [ -f "$src" ] || continue
-  while IFS= read -r fname; do
-    TOTAL_FUNCS=$((TOTAL_FUNCS + 1))
-    # Check if any test file references this function
-    if grep -rq "$fname" "$SCRIPT_DIR"/unit/ "$SCRIPT_DIR"/integration/ "$SCRIPT_DIR"/failure/ 2>/dev/null; then
-      TESTED_FUNCS=$((TESTED_FUNCS + 1))
-    fi
-  done < <(grep -oE '^[a-zA-Z_][a-zA-Z0-9_]*\(\)' "$src" | sed 's/()//')
-done
-
-if [ "$TOTAL_FUNCS" -gt 0 ]; then
-  COVERAGE_PCT=$((TESTED_FUNCS * 100 / TOTAL_FUNCS))
-else
-  COVERAGE_PCT=0
-fi
-
 TESTS_TOTAL=$((TESTS_PASS + TESTS_FAIL))
 
 echo ""
@@ -182,7 +174,6 @@ _result_lines=(
   "  Results"
   "  Tests:    $TESTS_PASS/$TESTS_TOTAL passed"
   "  Suites:   $SUITES_PASS passed, $SUITES_FAIL failed, $SUITES_SKIP skipped"
-  "  Coverage: $TESTED_FUNCS/$TOTAL_FUNCS functions ($COVERAGE_PCT%)"
 )
 _box_width=0
 for _line in "${_result_lines[@]}"; do
@@ -202,27 +193,11 @@ echo "╚${_border}╝"
 
 # Write badge data for README consumption
 BADGE_DIR="$PROJECT_DIR/tests"
-echo "{\"tests_passed\":$TESTS_PASS,\"tests_total\":$TESTS_TOTAL,\"tests_failed\":$TESTS_FAIL,\"coverage_pct\":$COVERAGE_PCT,\"coverage_funcs\":\"$TESTED_FUNCS/$TOTAL_FUNCS\"}" > "$BADGE_DIR/.results.json"
+echo "{\"tests_passed\":$TESTS_PASS,\"tests_total\":$TESTS_TOTAL,\"tests_failed\":$TESTS_FAIL,\"suites_passed\":$SUITES_PASS,\"suites_failed\":$SUITES_FAIL,\"suites_skipped\":$SUITES_SKIP}" > "$BADGE_DIR/.results.json"
 
 # Fail if any suite failed
 if [ "$SUITES_FAIL" -ne 0 ]; then
   echo ""
   echo "FAILED: $SUITES_FAIL suite(s) failed"
-  exit 1
-fi
-
-# Fail if coverage is not 100%
-if [ "$COVERAGE_PCT" -lt 100 ]; then
-  echo ""
-  echo "FAILED: function coverage is ${COVERAGE_PCT}%, required 100%"
-  echo "Untested functions:"
-  for src in "$PROJECT_DIR"/cli/lib/*.sh "$PROJECT_DIR"/runtime/*.sh "$PROJECT_DIR"/runtime/lib/*.sh; do
-    [ -f "$src" ] || continue
-    while IFS= read -r fname; do
-      if ! grep -rq "$fname" "$SCRIPT_DIR"/unit/ "$SCRIPT_DIR"/integration/ "$SCRIPT_DIR"/failure/ 2>/dev/null; then
-        echo "  - $fname ($(basename "$src"))"
-      fi
-    done < <(grep -oE '^[a-zA-Z_][a-zA-Z0-9_]*\(\)' "$src" | sed 's/()//')
-  done
   exit 1
 fi

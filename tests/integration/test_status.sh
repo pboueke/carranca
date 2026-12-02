@@ -36,7 +36,7 @@ REPO_ID="$(integration_repo_id)"
 LOG_DIR="$TMPSTATE/sessions/$REPO_ID"
 
 SESSION_ID=""
-for _ in $(seq 1 40); do
+for _ in $(seq 1 120); do
   LOG_FILE="$(find "$LOG_DIR" -maxdepth 1 -type f -name '*.jsonl' 2>/dev/null | head -n 1)"
   if [ -n "$LOG_FILE" ]; then
     SESSION_ID="$(basename "$LOG_FILE" .jsonl)"

@@ -177,13 +177,21 @@ RUN_OUTPUT_FILE="$TMPDIR/fail-closed-run.out"
 bash "$CARRANCA_HOME/cli/run.sh" >"$RUN_OUTPUT_FILE" 2>&1 &
 RUN_PID=$!
 
+SESSION_ID=""
 LOGGER_NAME=""
 AGENT_NAME=""
-for _ in $(seq 1 60); do
-  LOGGER_NAME="$("$RUNTIME" ps --format '{{.Names}}' | awk '/^carranca-[0-9a-f]+-logger$/{print; exit}')"
-  AGENT_NAME="$("$RUNTIME" ps --format '{{.Names}}' | awk '/^carranca-[0-9a-f]+-agent$/{print; exit}')"
-  if [ -n "$LOGGER_NAME" ] && [ -n "$AGENT_NAME" ]; then
-    break
+for _ in $(seq 1 120); do
+  if [ -z "$SESSION_ID" ]; then
+    SESSION_ID="$(grep -oE 'Starting carranca session [0-9a-f]+' "$RUN_OUTPUT_FILE" 2>/dev/null | awk '{print $NF}' | head -1 || true)"
+  fi
+  if [ -n "$SESSION_ID" ]; then
+    RUNNING="$("$RUNTIME" ps --format '{{.Names}}' 2>/dev/null || true)"
+    if echo "$RUNNING" | grep -qx "carranca-${SESSION_ID}-logger" && \
+       echo "$RUNNING" | grep -qx "carranca-${SESSION_ID}-agent"; then
+      LOGGER_NAME="carranca-${SESSION_ID}-logger"
+      AGENT_NAME="carranca-${SESSION_ID}-agent"
+      break
+    fi
   fi
   sleep 0.5
 done

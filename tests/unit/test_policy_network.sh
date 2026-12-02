@@ -198,6 +198,158 @@ assert_contains "network event has policy network" '"policy":"network"' "$event"
 assert_contains "network event has action configured" '"action":"configured"' "$event"
 assert_contains "network event has rules" "rules:1.2.3.4:443,5.6.7.8:443" "$event"
 
+# --- Allow-list parsing, wildcard rejection, IPv6 bracket & port validation ---
+
+echo ""
+echo "--- allow-list validation (carranca_network_parse_allow_entry) ---"
+
+# Exact hostname:port accepted
+carranca_network_parse_allow_entry "api.anthropic.com:443"
+assert_eq "exact host parsed" "api.anthropic.com" "$CARRANCA_NET_HOST"
+assert_eq "exact port parsed" "443" "$CARRANCA_NET_PORT"
+assert_eq "exact host is_ipv6 false" "false" "$CARRANCA_NET_IS_IPV6"
+
+# Literal IPv6 bracket [addr]:port accepted
+carranca_network_parse_allow_entry "[2001:db8::1]:443"
+assert_eq "ipv6 bracket host parsed" "[2001:db8::1]" "$CARRANCA_NET_HOST"
+assert_eq "ipv6 bracket port parsed" "443" "$CARRANCA_NET_PORT"
+assert_eq "ipv6 bracket is_ipv6 true" "true" "$CARRANCA_NET_IS_IPV6"
+
+# Wildcard *.anthropic.com:443 rejected cleanly
+rc=0
+wild_out="$(carranca_network_parse_allow_entry "*.anthropic.com:443" 2>&1)" || rc=$?
+assert_eq "wildcard *.anthropic.com:443 rejected" "1" "$rc"
+assert_contains "wildcard error mentions exact hostnames" "api.anthropic.com:443" "$wild_out"
+
+# Invalid ports rejected
+for bad_entry in "api.anthropic.com:abc" "api.anthropic.com:99999" "api.anthropic.com:0" "api.anthropic.com:" "[2001:db8::1]:99999" "[2001:db8::1]:abc"; do
+  rc=0
+  (carranca_network_parse_allow_entry "$bad_entry" 2>/dev/null) || rc=$?
+  assert_eq "invalid port rejected: $bad_entry" "1" "$rc"
+done
+
+# Unbracketed IPv6 and malformed IPv6 rejected
+for bad_v6 in "2001:db8::1:443" "[not-an-ip]:443" "[2001:db8::1]"; do
+  rc=0
+  (carranca_network_parse_allow_entry "$bad_v6" 2>/dev/null) || rc=$?
+  assert_eq "malformed IPv6 rejected: $bad_v6" "1" "$rc"
+done
+
+# --- End-to-end cli/run.sh network allow-list enforcement ---
+
+if carranca_config_has_yq; then
+  echo ""
+  echo "--- cli/run.sh filtered network enforcement ---"
+
+  NET_MOCK_BIN="$TMPDIR/mock-bin"
+  NET_REPO="$TMPDIR/net-repo"
+  NET_STATE="$TMPDIR/net-state"
+  mkdir -p "$NET_MOCK_BIN" "$NET_REPO/.carranca" "$NET_STATE"
+  touch "$NET_REPO/.carranca/Containerfile"
+
+  cat > "$NET_MOCK_BIN/podman" <<'EOF'
+#!/usr/bin/env bash
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  info)
+    [ "${1:-}" = "--format" ] && echo "false"
+    exit 0
+    ;;
+  inspect)
+    if [[ "$*" == *"State.Running"* ]]; then echo "true"; else echo "deadbeef|123"; fi
+    exit 0
+    ;;
+  run)
+    if [ -n "${NET_AGENT_ARGS:-}" ] && [[ "$*" != *"-logger"* ]]; then
+      printf '%s\n' "$@" > "$NET_AGENT_ARGS"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$NET_MOCK_BIN/podman"
+
+  # 1. Wildcard rejected by cli/run.sh
+  cat > "$NET_REPO/.carranca.yml" <<'EOF'
+agents:
+  - name: codex
+    adapter: codex
+    command: echo ok
+runtime:
+  engine: podman
+  network:
+    default: deny
+    allow:
+      - "*.anthropic.com:443"
+EOF
+  rc=0
+  run_wild_out="$(
+    cd "$NET_REPO"
+    PATH="$NET_MOCK_BIN:$PATH" \
+    CARRANCA_HOME="$SCRIPT_DIR" \
+    CARRANCA_STATE="$NET_STATE" \
+    CARRANCA_CONTAINER_RUNTIME="podman" \
+    bash "$SCRIPT_DIR/cli/run.sh" 2>&1
+  )" || rc=$?
+  assert_eq "cli/run.sh rejects wildcard allow-list entry" "1" "$rc"
+  assert_contains "cli/run.sh wildcard error is actionable" "api.anthropic.com:443" "$run_wild_out"
+
+  # 2. Invalid port rejected by cli/run.sh
+  cat > "$NET_REPO/.carranca.yml" <<'EOF'
+agents:
+  - name: codex
+    adapter: codex
+    command: echo ok
+runtime:
+  engine: podman
+  network:
+    default: deny
+    allow:
+      - "api.anthropic.com:99999"
+EOF
+  rc=0
+  (
+    cd "$NET_REPO"
+    PATH="$NET_MOCK_BIN:$PATH" \
+    CARRANCA_HOME="$SCRIPT_DIR" \
+    CARRANCA_STATE="$NET_STATE" \
+    CARRANCA_CONTAINER_RUNTIME="podman" \
+    bash "$SCRIPT_DIR/cli/run.sh" >/dev/null 2>&1
+  ) || rc=$?
+  assert_eq "cli/run.sh rejects invalid port 99999" "1" "$rc"
+
+  # 3. Literal IPv6 [2001:db8::1]:443 accepted and passed to NETWORK_POLICY_RULES
+  cat > "$NET_REPO/.carranca.yml" <<'EOF'
+agents:
+  - name: codex
+    adapter: codex
+    command: echo ok
+runtime:
+  engine: podman
+  network:
+    default: deny
+    allow:
+      - "[2001:db8::1]:443"
+volumes:
+  cache: false
+EOF
+  rc=0
+  (
+    cd "$NET_REPO"
+    PATH="$NET_MOCK_BIN:$PATH" \
+    CARRANCA_HOME="$SCRIPT_DIR" \
+    CARRANCA_STATE="$NET_STATE" \
+    CARRANCA_CONTAINER_RUNTIME="podman" \
+    NET_AGENT_ARGS="$TMPDIR/net-agent.args" \
+    bash "$SCRIPT_DIR/cli/run.sh" >/dev/null 2>&1
+  ) || rc=$?
+  assert_eq "cli/run.sh accepts literal IPv6 [2001:db8::1]:443" "0" "$rc"
+  assert_contains "cli/run.sh sets NETWORK_POLICY_RULES with bracketed IPv6" \
+    "NETWORK_POLICY_RULES=[2001:db8::1]:443" "$(cat "$TMPDIR/net-agent.args")"
+fi
+
 rm -rf "$TMPDIR"
 
 echo ""

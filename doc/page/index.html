@@ -294,7 +294,7 @@
       enforceable guardrails, and forgery detection.
     </p>
     <div class="links">
-      <a href="https://github.com/pboueke/carranca">source 0.17.6</a>
+      <a href="https://github.com/pboueke/carranca">source 0.18.0</a>
     </div>
   </div>
 
@@ -319,9 +319,10 @@ Get from zero to a running agent session in under five minutes.
   [Docker](https://www.docker.com/). Carranca auto-detects which is available;
   set `CARRANCA_CONTAINER_RUNTIME` to force one.
 - **Bash 4+** (ships with most Linux distributions; on macOS use `brew install bash`).
-- An **agent CLI** already installed on your host (e.g. `codex`, `claude`, or
-  `opencode`). Carranca runs the agent inside a container, but `carranca init`
-  needs to know which starter to scaffold.
+- **API credentials** (or CLI login) for your chosen agent (`codex`, `claude`, or
+  `opencode`). The agent CLI itself is installed **inside the container** via
+  `.carranca/Containerfile` — it does not need to be installed on your host;
+  `carranca init --agent &lt;name&gt;` scaffolds the matching starter configuration.
 
 ## Install
 
@@ -426,7 +427,7 @@ Carranca is a workflow, policy, and audit layer that wraps coding-agent
 execution inside operator-controlled containers, whether on a developer's
 local machine or in CI and headless automation. It makes day-to-day development
 with coding agents more practical and disciplined, giving engineers reviewable
-evidence, enforceable guardrails, and live session visibility without giving up
+evidence, bounded execution controls, and live session visibility without giving up
 repo context.
 
 Carranca does not claim to replace stronger isolation substrates or
@@ -455,9 +456,10 @@ Carranca already provides:
 - **Deep observability**: shell-command capture, file mutation events, execve
   tracing, network connection logging, resource sampling, and secret-read
   monitoring
-- **Technical policy enforcement**: network filtering, resource limits,
-  time-boxed sessions, read-only overlays for watched paths, and pre-commit
-  policy hooks
+- **Technical policy controls and guardrails**: network filtering, resource
+  limits, host-enforced time-boxed sessions, read-only overlays for watched
+  paths, and cooperative pre-commit policy hooks (host/CI checks provide hard
+  commit gating)
 - **Adversarial hardening**: all capabilities dropped, read-only root
   filesystem, seccomp filtering, FIFO forgery detection, and an independent
   observer sidecar for cross-referencing agent-reported events against
@@ -614,7 +616,7 @@ transient images.
        │     └── writes events to FIFO with source: "observer"
        │
        └── &lt;runtime&gt; run -it (agent)
-             ├── --cap-drop ALL, --read-only, seccomp profile
+             ├── --cap-drop ALL, --read-only, built-in/strict seccomp profile
              ├── shell-wrapper opens FIFO
              ├── writes shell events to FIFO
              ├── heartbeat every 30s
@@ -678,7 +680,7 @@ Two or three containers share a tmpfs volume containing a Unix FIFO:
 - The user installs their agent CLI, language runtimes, tools
 - Mounts: FIFO volume (rw), workspace (rw), optional cache dir (rw), optional custom volumes, repo-local Carranca skills during `run`, repo-local user skills, and install-managed Carranca skills during `config`
 - Runs as the invoking host UID:GID on Linux, or `--userns keep-id` on rootless Podman, so bind-mounted workspace writes keep usable host ownership
-- Hardened by default: `--cap-drop ALL`, `--read-only` root filesystem, seccomp profile blocking dangerous syscalls
+- Hardened by default: `--cap-drop ALL`, `--read-only` root filesystem, and the container runtime's built-in allowlist seccomp profile (or Carranca's tighter allowlist via `runtime.seccomp_profile: strict`)
 - The shell wrapper is always injected as the entrypoint
 - When fine-grained network policies are active (`runtime.network` object form),
   the entrypoint is overridden to `network-setup.sh` which applies iptables rules
@@ -758,9 +760,11 @@ depends on the runtime and network configuration:
   `--userns-remap` is supported but not the default configuration.
 - **Network policy mode** (`network-setup.sh`) is the one case where the
   entrypoint starts as container root — it needs to apply iptables and
-  ip6tables rules. After configuring the firewall it drops privileges to the
-  target UID:GID via `su`. Both values are validated as positive integers &gt; 0
-  before the transition.
+  ip6tables rules. After configuring the firewall, every code path in
+  `network-setup.sh` drops privileges to the validated target UID:GID (&gt; 0)
+  using `su-exec` as primary (direct exec, no fork) with a validated `su`
+  fallback (failing closed if a read-only rootfs prevents user creation when
+  switching).
 
 Because the container UID matches the host UID in every mode, workspace files
 written by the agent retain usable host ownership — no post-session `chown` is
@@ -892,24 +896,24 @@ observability:
 | `agents[].adapter` | No | `default` | Adapter selection: `default`, `claude`, `codex`, `opencode`, or `stdin` |
 | `runtime.engine` | No | `auto` | Runtime engine: `auto`, `docker`, or `podman` |
 | `runtime.network` | No | `true` | Boolean `true`/`false` or object with `default`/`allow` keys. `false` adds `--network=none`. Object form enables fine-grained network filtering via iptables |
-| `runtime.network.default` | No | — | Network policy default: must be `deny`. Presence of this key switches to filtered mode with iptables OUTPUT DROP + allow-list. Requires yq |
-| `runtime.network.allow` | No | — | List of `host:port` entries allowed through the firewall (e.g., `*.anthropic.com:443`). Requires yq |
-| `runtime.extra_flags` | No | — | Extra flags appended to the agent container `run` command |
+| `runtime.network.default` | No | — | Network policy default: must be `deny`. Presence of this key switches to filtered mode with iptables OUTPUT DROP + allow-list. Requires Mike Farah's Go `yq` v4 (Python `yq` is automatically ignored in favor of the awk fallback) |
+| `runtime.network.allow` | No | — | List of exact `host:port`, `IPv4:port`, or `[IPv6]:port` entries allowed through the firewall (e.g., `api.anthropic.com:443`). Wildcards (`*.`) are rejected. Requires Mike Farah's Go `yq` v4 |
+| `runtime.extra_flags` | No | — | Extra flags appended to the agent container `run` command (`--user` and `--tmpfs` require `--trust-repo-flags`) |
 | `runtime.logger_extra_flags` | No | — | Extra flags appended to the logger container `run` command |
-| `runtime.seccomp_profile` | No | `default` | Seccomp profile for agent container. `default` (denylist — blocks dangerous syscalls, auto-permits new ones). `strict` (allowlist — only permits needed syscalls, tighter but may need operator tuning). `unconfined` disables seccomp. Absolute path for custom profile. Linux only |
+| `runtime.seccomp_profile` | No | `default` | Seccomp profile for agent container. `default` uses the container runtime's built-in allowlist profile (not a custom denylist). `strict` uses Carranca's tighter allowlist (`runtime/security/seccomp-strict.json`), which may need operator tuning. `unconfined` disables seccomp. Absolute path for custom profile. Linux only |
 | `runtime.apparmor_profile` | No | — | AppArmor profile name for agent container. Must be pre-loaded via `apparmor_parser -r`. `unconfined` to disable. Empty (default) uses runtime default. Linux only |
 | `runtime.cap_drop_all` | No | `true` | When `true`, drops all Linux capabilities from the agent container via `--cap-drop ALL`. `cap_add` becomes a strict allowlist applied after the drop |
 | `runtime.read_only` | No | `true` | When `true`, runs agent container with `--read-only` root filesystem. `/tmp`, `/var/tmp`, `/run` get tmpfs mounts. `/workspace`, `/fifo`, and cache home are unaffected. When cache is disabled, `/home/carranca` gets a tmpfs mount |
 | `runtime.cap_add` | No | — | List of Linux capabilities added to the agent container via `--cap-add`. When `cap_drop_all` is `true` (default), these are the only capabilities the agent has |
 | `volumes.cache` | No | `true` | Persists `/home/carranca` under `~/.local/state/carranca/cache/&lt;repo-id&gt;/home/` |
 | `volumes.extra` | No | — | Extra bind mounts added only to the agent container |
-| `policy.docs_before_code` | No | — | `warn`, `enforce`, or `off`. When `warn` or `enforce`, injects git pre-commit hooks. `enforce` blocks commits that modify code without documentation |
-| `policy.tests_before_impl` | No | — | `warn`, `enforce`, or `off`. When `warn` or `enforce`, injects git pre-commit hooks. `enforce` blocks commits that modify implementation without tests |
-| `policy.max_duration` | No | — | Seconds; logger removes FIFO after this wall-clock limit, triggering agent fail-closed exit. `0` or absent means no limit |
-| `policy.resource_limits.memory` | No | — | Container memory limit (e.g., `2g`, `512m`). Passed as `--memory` to agent container. Requires yq |
-| `policy.resource_limits.cpus` | No | — | CPU limit (e.g., `2.0`). Passed as `--cpus` to agent container. Requires yq |
-| `policy.resource_limits.pids` | No | — | Max number of processes. Passed as `--pids-limit` to agent container. Requires yq |
-| `policy.filesystem.enforce_watched_paths` | No | `false` | When `true`, `watched_paths` directories and files are bind-mounted read-only. Requires yq |
+| `policy.docs_before_code` | No | — | `warn`, `enforce`, or `off`. Cooperative pre-commit guardrail (bypassable by an adversarial agent). When `warn` or `enforce`, injects git pre-commit hooks; `enforce` asks the hook to block commits that modify code without documentation |
+| `policy.tests_before_impl` | No | — | `warn`, `enforce`, or `off`. Cooperative pre-commit guardrail (bypassable by an adversarial agent). When `warn` or `enforce`, injects git pre-commit hooks; `enforce` asks the hook to block commits that modify implementation without tests |
+| `policy.max_duration` | No | — | Seconds; host-side supervisor enforces the wall-clock limit via `rm -f` on the agent container (`exit 124`), in addition to the logger timer. `0` or absent means no limit |
+| `policy.resource_limits.memory` | No | — | Container memory limit (e.g., `2g`, `512m`). Passed as `--memory` to agent container. Requires Mike Farah's Go `yq` v4 |
+| `policy.resource_limits.cpus` | No | — | CPU limit (e.g., `2.0`). Passed as `--cpus` to agent container. Requires Mike Farah's Go `yq` v4 |
+| `policy.resource_limits.pids` | No | — | Max number of processes. Passed as `--pids-limit` to agent container. Requires Mike Farah's Go `yq` v4 |
+| `policy.filesystem.enforce_watched_paths` | No | `false` | When `true`, `watched_paths` directories and files are bind-mounted read-only. Requires Mike Farah's Go `yq` v4 |
 | `watched_paths` | No | — | File events matching watched patterns are tagged with `"watched":true` in session logs |
 | `observability.resource_interval` | No | `10` | Seconds between cgroup resource samples; `0` disables |
 | `observability.execve_tracing` | No | `false` | Enable strace-based execve tracing in the logger; adds `CAP_SYS_PTRACE` to logger. Not required when `independent_observer` is enabled (the observer always traces) |
@@ -922,7 +926,7 @@ observability:
 | `orchestration.merge` | No | `carry` | Pipeline workspace merge: `carry` (next agent sees previous changes) or `discard` (each agent gets original workspace) |
 | `environment.passthrough` | No | — | List of host environment variable names to forward to the agent container. Only vars that exist in the host env are passed; missing vars are skipped with a warning |
 | `environment.env_file` | No | — | Path to a `.env` file on the host. Supports `~` expansion. Standard format: `KEY=VALUE`, optional `export` prefix, `#` comments, quoted values. File must exist if configured |
-| `environment.vars` | No | — | Map of environment variables defined directly in the config (e.g., `MY_VAR: value`). Requires yq for map parsing; awk fallback supports simple `key: value` pairs |
+| `environment.vars` | No | — | Map of environment variables defined directly in the config (e.g., `MY_VAR: value`). Requires Mike Farah's Go `yq` v4 for full map parsing; awk fallback supports simple `key: value` pairs |
 
 ### Runtime resolution
 
@@ -1128,6 +1132,14 @@ Mount behavior differs from `carranca run`:
 - user-managed skills come from `.carranca/skills/user/` when present and are
   mounted at `/user-skills`
 - the workspace is mounted read-only
+- filtered network mode (`runtime.network` object form) fails closed to
+  `--network=none` during `carranca config`
+
+Redacted sections in `.carranca.yml` (`policy`, `watched_paths`, `observability`,
+`orchestration`, `environment`, and `runtime.network` allowlist objects) are
+stripped before exposing the config to the config agent, then **preserved and
+merged back** when applying the proposal so operator-defined security controls
+are not overwritten.
 
 `carranca config` uses the same TTY rule as `run`: `-it` when stdin is a TTY,
 `-i` otherwise.
@@ -1728,7 +1740,7 @@ runtime:
     default: deny
     allow:
       - "registry.npmjs.org:443"
-      - "*.anthropic.com:443"
+      - "api.anthropic.com:443"
 ```
 
 This ensures the agent cannot run indefinitely, consume unbounded
@@ -1818,12 +1830,13 @@ Typical lifecycle patterns:
 Commands executed through the shell wrapper.
 
 ```json
-{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-22T09:45:02Z","session_id":"abc12345","command":"npm test","exit_code":0,"duration_ms":3420,"cwd":"/workspace/src","seq":4}
+{"type":"shell_command","source":"shell-wrapper","ts":"2026-03-22T09:45:02Z","start_ts":"2026-03-22T09:44:59Z","session_id":"abc12345","command":"npm test","exit_code":0,"duration_ms":3420,"cwd":"/workspace/src","seq":4}
 ```
 
 Today this records the top-level configured agent command as seen by the
-wrapper. It does not trace every subprocess or internal tool call the agent may
-spawn after startup.
+wrapper, including `start_ts` (command start timestamp) used for
+cross-referencing against independent `execve_event` observations. It does not
+trace every subprocess or internal tool call the agent may spawn after startup.
 
 **Limitation:** Agent-native operations such as direct file edits via tool APIs
 still bypass shell-wrapper command capture.
@@ -1931,7 +1944,7 @@ To verify an exported archive independently:
 ```bash
 # Verify the archive signature
 KEY="$(cat &lt;session-id&gt;/&lt;session-id&gt;.hmac-key)"
-openssl dgst -sha256 -macopt "hexkey:$KEY" -hex &lt;session-id&gt;.tar | awk '{print $NF}'
+openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" -hex &lt;session-id&gt;.tar | awk '{print $NF}'
 cat &lt;session-id&gt;.tar.sig
 ```
 
@@ -1964,7 +1977,8 @@ Malformed data received on the FIFO.
 
 ### `execve_event`
 
-Process execution captured by strace. When
+Process execution (`execve` and `execveat` syscalls, captured with `-s 256`
+argument length) traced by strace. When
 `observability.independent_observer: true`, the observer sidecar always runs
 strace from outside the agent's PID namespace (source: `observer`) regardless
 of the `execve_tracing` setting. When `independent_observer` is not enabled,
@@ -2045,13 +2059,13 @@ fail structural or temporal validation. These events are always emitted
 |--------|---------|
 | `missing_required_fields` | FIFO event missing `type`, `source`, `ts`, or `session_id` |
 | `timestamp_before_session` | Event `ts` is before the session start time |
-| `timestamp_future` | Event `ts` is more than 5 seconds in the future |
-| `timestamp_regression` | Event `ts` regresses more than 60 seconds from the previous FIFO event |
+| `timestamp_future` | Event `ts` is more than 2 seconds in the future |
+| `timestamp_regression` | Event `ts` regresses more than 30 seconds from the previous FIFO event |
 | `seq_injection_attempt` | FIFO event contains `seq` or `hmac` fields (logger is sole authority) |
 | `source_impersonation` | FIFO event claims a `source` that only writes directly to the log (`strace`, `inotifywait`, `carranca`, etc.) |
 | `observer_token_invalid` | FIFO event claims `source:"observer"` but does not carry a valid authentication token |
-| `shell_command_without_execve` | Shell command reported by agent has no corresponding execve event from the observer within ±3s (best-effort heuristic; review recommended) |
-| `unmatched_execve_activity` | Execve event observed by the observer has no corresponding shell command from the agent within ±3s (best-effort heuristic; review recommended) |
+| `shell_command_without_execve` | Shell command reported by agent has no corresponding execve event from the observer within `[start_ts - 3s, ts + 3s]` (best-effort heuristic; review recommended) |
+| `unmatched_execve_activity` | Execve event observed by the observer has no corresponding shell command from the agent within `[start_ts - 3s, ts + 3s]` (best-effort heuristic; review recommended) |
 
 ### Session timeline
 
@@ -2063,7 +2077,7 @@ carranca log --timeline --session abc12345
 
 Each event type maps to a glyph: `&gt;&gt;` lifecycle, `$` command, `F+/F~/F-`
 file mutation, `X` execve, `N` network, `R` resource, `A` file access,
-`P` policy, `!` integrity.
+`P` policy, `!` integrity (`integrity_event` and `invalid_event`).
 
 ## Event provenance
 
@@ -2129,6 +2143,7 @@ developers:
 - file-event totals split by create, modify, and delete
 - top touched paths ranked by event count
 - command totals, failures, and ordered shell-wrapper command list
+- integrity warnings (`integrity_event` and `invalid_event` counts and reasons)
 
 Examples:
 
@@ -2203,31 +2218,32 @@ cross-referencing to detect unreported or forged activity.
 | Host isolation | Hard boundary | Container runtime boundary through Podman or Docker; the agent only sees mounted paths |
 | Session logging | Transparency tool | Shell wrapper writes events to FIFO, logger writes JSONL |
 | Event provenance | Transparency tool | Each event tagged with origin source for trust-level analysis |
-| Fail-closed logging | Hard boundary | Broken FIFO pipe kills the shell wrapper → agent stops |
+| Fail-closed logging | Hard boundary | Host-side supervisor monitors logger liveness and force-removes the agent container (`exit 71`) if the logger dies (even on `SIGKILL` or crash), combined with bounded FIFO writes in `shell-wrapper.sh` |
 | Append-only log | Best-effort | `chattr +a` when `CAP_LINUX_IMMUTABLE` is available |
-| HMAC event chain | Verified evidence | Per-session HMAC key signs each event; chain detects tampering |
+| HMAC event chain | Verified evidence | Per-session HMAC-SHA256 key signs each event; chain detects tampering |
 | Checksum hardening | Verified evidence | Parallel SHA-256 checksum file for tamper detection without `chattr +a` |
 | Log export | Archival | Self-contained signed tar archive for compliance and forensics |
-| execve tracing | Ground truth | strace captures all process execution in agent PID namespace |
-| Independent observer | Ground truth | Execve/network monitoring in separate sidecar outside agent's namespaces; observer events authenticated via shared token on `/state/` (agent cannot access). Cross-referencing at session end is a best-effort heuristic (±3s window, greedy 1:1 match) that flags anomalies for human review |
+| execve tracing | Ground truth | strace captures `execve` and `execveat` (`-s 256`) process execution in agent PID namespace |
+| Independent observer | Ground truth | `execve`/`execveat` (`-s 256`) and network monitoring in separate sidecar outside agent's namespaces; observer events authenticated via shared token on `/state/` (agent cannot access). Cross-referencing at session end matches `execve_event`s against `shell_command` `[start_ts - 3s, ts + 3s]` execution windows as a best-effort heuristic; late attachment can still miss very short-lived startup commands |
 | Network logging | Ground truth | `/proc/net/tcp` polling captures outbound connections |
-| Secret read monitoring | Ground truth | fanotify captures file reads on watched paths |
+| Secret read monitoring | Ground truth | `fanotify` (`FAN_MARK_FILESYSTEM` with workspace path-prefix filtering, requires `CAP_SYS_ADMIN`) captures file reads on watched paths |
 | Resource tracking | Transparency tool | cgroup v2 stats sample CPU, memory, and PID count |
 | Resource limits | Hard boundary | Container runtime enforces `--memory`, `--cpus`, `--pids-limit` via cgroup limits |
-| Time-boxed sessions | Hard boundary | Logger removes FIFO after `policy.max_duration` seconds, triggering agent fail-closed exit |
+| Time-boxed sessions | Hard boundary | Host-side supervisor enforces wall-clock `policy.max_duration` via `rm -f` on the agent container (`exit 124`), in addition to the logger timer, so an untrusted agent cannot defeat timeout via `SIGTERM` trapping or killing child watchdogs |
 | Filesystem access control | Hard boundary | Bind-mount `:ro` overlays prevent writes to `watched_paths` entries |
-| Policy hooks | Enforcement tool | Git `core.hooksPath` injects pre-commit hooks; `enforce` mode blocks policy-violating commits |
-| Network policies | Hard boundary | iptables rules restrict outbound traffic to allow-listed destinations (rootful mode only) |
+| Policy hooks | Cooperative guardrail | Git `core.hooksPath` injects pre-commit hooks (`docs_before_code`, `tests_before_impl`); because hooks run inside the agent container, an untrusted agent can bypass them (`--no-verify`, `-c`, `.git/config`, `~/.gitconfig`) — hard enforcement belongs on the host or in CI |
+| Network policies | Hard boundary | iptables/ip6tables rules restrict outbound traffic to exact hostnames or IPv4/IPv6 literals (rootful mode only; `*.` wildcards are rejected because iptables operates at L3/L4 and apex resolution does not match subdomains; dynamic CDN DNS rotation can drift after startup resolution) |
 | Capability drop | Hard boundary | `--cap-drop ALL` removes all Linux capabilities; `runtime.cap_add` is a strict allowlist |
 | Read-only root FS | Hard boundary | `--read-only` prevents agent from modifying its own runtime environment; explicit tmpfs for writable paths |
-| Seccomp filtering | Hard boundary | Default denylist profile blocks dangerous syscalls (ptrace, mount, unshare, module loading, etc.). `strict` allowlist profile (~200 syscalls, `SCMP_ACT_ERRNO` default) available via `runtime.seccomp_profile: strict` for tighter filtering at the cost of potential operator tuning |
+| Seccomp filtering | Hard boundary | `default` uses the container runtime's built-in architecture-aware allowlist profile (`SCMP_ACT_ERRNO`). `strict` applies Carranca's tighter allowlist (`runtime/security/seccomp-strict.json`, removing `memfd_create`/`execveat`) via `runtime.seccomp_profile: strict` |
 | AppArmor confinement | Opt-in hardening | Reference AppArmor profile restricts file access, mounts, and ptrace; user must load and configure |
+| Repo flag/env gating | Hard boundary | Dangerous `extra_flags` (`--user`, `--tmpfs`) and loader/runtime env overrides require `--trust-repo-flags` |
 
 ## Current limitations and non-goals
 
 | Limitation | Status | Notes |
 |------------|--------|-------|
-| Formal proof of agent honesty | Not provided | FIFO validation, token-authenticated observer events, and cross-referencing raise evidence quality, but the end-of-session matching remains a best-effort heuristic for human review |
+| Formal proof of agent honesty | Not provided | FIFO validation, token-authenticated observer events, and cross-referencing raise evidence quality, but end-of-session matching (`[start_ts - 3s, ts + 3s]` window) remains a best-effort heuristic for human review, and late observer attachment can miss very short-lived startup commands |
 | Remote attestation of the host, kernel, or container runtime | Not provided | Carranca trusts the operator-controlled machine and runtime; it does not produce third-party-verifiable attestation today |
 | Complete semantic capture of every file change | Not provided | Carranca logs shell activity, execve events, file mutations, and watched-path reads, but it does not record a syscall-level proof of every byte written |
 | Guaranteed fine-grained egress filtering in every runtime mode | Partially provided | Filtered allow-lists use iptables and require a mode that can apply those rules; rootless Podman falls back to `--network=none` instead of filtered allow-list enforcement |
@@ -2242,14 +2258,15 @@ cross-referencing to detect unreported or forged activity.
 | Agent edits/deletes session log | Mitigated | Agent container has no mount to log directory |
 | Agent forges shell events via FIFO | Partially mitigated | Structural/temporal validation detects malformed forgeries; observer events are token-authenticated; cross-referencing flags timing anomalies but uses a ±3s heuristic |
 | Agent suppresses events (kills FIFO) | Mitigated | Shell wrapper exits on broken pipe → agent stops |
-| Agent bypasses shell wrapper | Partially mitigated | Independent observer captures execve calls from outside agent namespace; cross-referencing flags unreported activity as a heuristic for review. Observer must attach to the container init process to trace all descendants |
-| Agent reads secrets from repo | Mitigated | fanotify captures file reads on `watched_paths` when `observability.secret_monitoring: true` |
-| Agent exfiltrates over network | Partially mitigated | Network logging records outbound connections; set `runtime.network: false` to disable entirely |
+| Agent bypasses shell wrapper | Partially mitigated | Independent observer captures `execve` and `execveat` (`-s 256`) calls from outside agent namespace; cross-referencing flags unreported activity against `[start_ts - 3s, ts + 3s]` as a heuristic for review. Late attachment can miss very short-lived startup commands |
+| Agent reads secrets from repo | Mitigated | `fanotify` (`FAN_MARK_FILESYSTEM` + path-prefix filtering) captures file reads on `watched_paths` when `observability.secret_monitoring: true` (requires `CAP_SYS_ADMIN`) |
+| Agent exfiltrates over network | Partially mitigated | Network logging records outbound connections; `runtime.network: false` disables networking; filtered allowlists match exact hostnames or IPv4/IPv6 literals only (no `*.` wildcards) and cannot track post-startup CDN DNS rotation |
 | Agent connects via IPv6 to bypass allow-list | Mitigated | ip6tables rules mirror iptables allow-list for IPv6 destinations. Degraded mode if ip6tables unavailable |
 | Agent exfiltrates via DNS tunneling | Known limitation | DNS queries to configured resolvers are unrestricted. Data can be encoded in DNS subdomains. Use `runtime.network: false` or a DNS filtering proxy for high-security environments |
 | Agent writes malicious code | Allowed by design | Review via session log + git diff |
-| Malicious `.carranca.yml` (repo compromise) | Operator-scoped risk | `.carranca.yml` is operator-authored trusted input; `eval` of `AGENT_COMMAND` is by design to support shell syntax. If an attacker controls `.carranca.yml` they control the agent command — same as controlling any shell script in the repo. Config is hidden from the agent at runtime via `/dev/null` bind mount |
-| Agent reads runtime policy config | Mitigated | `.carranca.yml` and `.carranca/` are hidden from the agent container via bind-mount overlays; `carranca config` redacts policy-sensitive fields before exposing config to the config agent |
+| Malicious `.carranca.yml` (repo compromise) | Operator-scoped risk | `.carranca.yml` is operator-authored trusted input; `eval` of `AGENT_COMMAND` is by design to support shell syntax. If an attacker controls `.carranca.yml` they control the agent command — same as controlling any shell script in the repo. `--user`, `--tmpfs`, and loader/runtime env overrides require `--trust-repo-flags` |
+| Agent reads runtime policy config | Partially mitigated | `.carranca.yml`, alternate `CARRANCA_CONFIG_FILE` (when inside workspace), and `.carranca/` are overlaid at runtime; **however**, if those files are tracked in `.git`, the agent can still read them via `git show HEAD:...` because `/workspace/.git` is mounted. `carranca config` redacts policy-sensitive fields before exposing config to the config agent |
+| Agent bypasses pre-commit policy hooks | Known limitation | `docs_before_code` and `tests_before_impl` are cooperative guardrails inside the agent container (`core.hooksPath`) and can be bypassed with `--no-verify`, `-c`, `.git/config`, or `~/.gitconfig`. Hard enforcement belongs on the host or in CI |
 | User tampers with log after session | Partially mitigated | HMAC chain + checksum file detect post-session tampering; `chattr +a` when available. Without `chattr +a` (rootless Podman), truncation and re-append with a valid HMAC chain is possible. Run `carranca log --verify` after sessions; consider external log shipping for high-assurance environments |
 
 ## Failure behavior
@@ -2258,7 +2275,7 @@ cross-referencing to detect unreported or forged activity.
 |----------|----------|
 | Shell logging unavailable (FIFO not created) | Fail closed — refuse to start agent |
 | File event logging unavailable (no file watcher) | Degraded mode — shell logging continues |
-| Logger dies mid-session | Fail closed — broken pipe kills agent |
+| Logger dies mid-session | Fail closed — host-side supervisor force-removes agent container (`exit 71`), plus bounded FIFO writes in `shell-wrapper.sh` |
 | `chattr +a` unavailable | Degraded mode — log still written, not append-only |
 | strace unavailable or `SYS_PTRACE` denied | Degraded mode — session proceeds without execve tracing |
 | cgroup mount unreadable | Degraded mode — session proceeds without resource tracking |
@@ -2272,17 +2289,19 @@ For details on the container UID model and user namespace isolation, see
 
 Carranca is an isolation, audit, policy-enforcement, and adversarial-hardening
 runtime. It makes sessions reviewable with cryptographic tamper detection,
-kernel-observed telemetry, and technical controls such as resource limits, time
-bounds, read-only root filesystem, capability drop, seccomp filtering, and
-network restrictions. FIFO forgery detection validates event structure and
+kernel-observed telemetry, and technical controls such as resource limits, host-enforced
+time bounds, read-only root filesystem, capability drop, allowlist seccomp filtering,
+and network restrictions. FIFO forgery detection validates event structure and
 timing. The independent observer sidecar provides kernel-level ground truth
 outside the agent's namespaces, with observer events authenticated via a shared
 token on `/state/` that the agent cannot access. Cross-referencing at session
-end is a best-effort heuristic (±3s timestamp window, greedy 1:1 matching)
+end is a best-effort heuristic (matching `execve_event`s against `[start_ts - 3s, ts + 3s]` execution windows)
 that flags anomalies for human review — it is not a proof of forgery.
+Pre-commit policy hooks (`docs_before_code`, `tests_before_impl`) act as cooperative
+guardrails inside the container rather than unbypassable security gates.
 Post-session log tampering is detectable via the HMAC chain and parallel
 checksum file. The current value proposition is not blind trust, but observable
-execution with enforceable guardrails, adversarial hardening, and verifiable
+execution with host-enforced boundaries, adversarial hardening, and verifiable
 evidence.
 </pre>
       </div>
@@ -2302,7 +2321,10 @@ dependencies. `shellcheck` enforces lint on every commit.
 
 `.carranca.yml` is operator configuration, like a Makefile or CI workflow. The
 operator controls what command runs. Carranca does not accept agent-authored
-commands. The config is hidden from the agent at runtime.
+commands. Config files (`.carranca.yml`, workspace-internal `CARRANCA_CONFIG_FILE`,
+and `.carranca/`) are overlaid at runtime (though committed versions remain
+readable via git history if tracked), and `--user`, `--tmpfs`, or loader/runtime
+env overrides in repo configs require `--trust-repo-flags`.
 
 **The HMAC key is on the same machine**
 
@@ -2325,6 +2347,16 @@ mostly complementary to Carranca rather than interchangeable with it.
       <summary>Changelog <span class="desc">Release history and version source of truth</span></summary>
       <div class="doc-content" data-source-path="doc/CHANGELOG.md">
         <pre class="doc-markdown-static">
+## 0.18.0
+- fix(security): **true HMAC-SHA256 &amp; log verification hardening** — log signing/verification and exports now use true HMAC-SHA256; tightened FIFO structural/temporal validation (`&gt; 2s` future, `&gt; 30s` regression)
+- fix(security): **seccomp, network privilege drop, and runtime flag safety** — `default` seccomp now uses the container runtime's built-in allowlist profile (removing `seccomp-agent.json`), `seccomp-strict.json` removes `memfd_create`/`execveat`, `network-setup.sh` drops privileges on every code path (`su-exec` primary, validated `su` fallback), `--user`/`--tmpfs` and loader env overrides require `--trust-repo-flags`, and container CLI flags use Bash arrays
+- fix(runtime): **host-side enforcement supervisor &amp; real-container reliability** — monitors logger liveness (force-killing agent container immediately with `kill` + `rm -f` and `exit 71` on logger loss) and enforces wall-clock `policy.max_duration` (`exit 124`), paired with bounded FIFO writes in `shell-wrapper.sh`; fixes headless/non-TTY `SIGTERM` teardown deadlock via interruptible background wait with preserved stdin; sets invoking host UID:GID ownership on `.hmac-key`/`.jsonl`/`.checksums` so `carranca log --verify` works on rootful Docker
+- test(audit): **real-container adversarial security suite (`tests/integration/test_security_audit.sh`)** — verifies true HMAC-SHA256 + wrong-key/truncation rejection, `strict` seccomp execution, env-var flag-injection defense, `CARRANCA_CONFIG_FILE` overlay &amp; artifact cleanup, host-enforced timeout against `SIGTERM`-trapping agents, logger `SIGKILL` fail-closed, and multi-agent pipeline orchestration on both Podman and Docker; fixes parallel test isolation in `test_kill.sh`, `test_fail_closed.sh`, and `test_status.sh`
+- fix(observability): **fanotify, strace, and cross-referencing** — `fanotify-watcher.c` uses `FAN_MARK_FILESYSTEM` with workspace path-prefix filtering; `strace` traces `execve` and `execveat` (`-s 256`); `shell_command` records `start_ts` for `[start_ts - 3s, ts + 3s]` cross-referencing; `integrity_event` and `invalid_event` appear in `carranca log` summaries and timelines
+- fix(cli): **config merge, `yq` detection, and multi-agent orchestration** — ignores Python `yq` in favor of Go `yq` v4 or awk fallback; `carranca config` preserves and merges back redacted sections (`policy`, `watched_paths`, `observability`, `orchestration`, `environment`, `runtime.network` allowlists) and fails closed to `--network=none` in filtered mode; `pipeline` + `isolated` + `carry` syncs changes back on exit 0 only and keeps per-agent session logs under `&lt;session-id&gt;-&lt;agent&gt;.*`
+- fix(test): **remove fake grep-based coverage metric** — removed text-grep function coverage loops and coverage badge generation from `tests/run_tests.sh`, `.githooks/update-badges.sh`, and `README.md`; reports accurate test and suite counts instead
+- docs: **trust model alignment and drift cleanup** — aligned `doc/trust-model.md`, `doc/objective.md`, `doc/faq.md`, `README.md`, and `doc/roadmap.md` with honest security claims (cooperative pre-commit guardrails, tracked config visibility via git, exact-host network allowlists); fixed drift across `doc/architecture.md`, `doc/configuration.md`, `doc/session-log.md`, `doc/ci.md`, `doc/quickstart.md`, `doc/multi-agent.md`, and `.github/workflows/ci.yml`
+
 ## 0.17.6
 - fix: **observer sidecar PID discovery on rootless Podman** — `_find_agent_host_pid()` now falls back to reading `/state/agent-host-pid` (written by the host lifecycle script) when the cgroup-based `/proc/*/cgroup` search fails; this is the common case on rootless Podman with cgroup v2 where container IDs are not embedded in cgroup paths
 - fix: **host PID written via single inspect call** — `carranca_lifecycle_resolve_agent_id()` now uses a combined `{{.Id}}|{{.State.Pid}}` format template to write both `agent-container-id` and `agent-host-pid` in one podman call, avoiding BoltDB lock contention that caused ~10s startup delays in rootless Podman

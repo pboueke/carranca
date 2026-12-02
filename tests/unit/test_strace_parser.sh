@@ -69,6 +69,37 @@ strace_line_to_event 'execve("", [], 0) = -1 ENOENT'
 COUNT="$(wc -l < "$LOG_FILE")"
 assert_eq "empty binary produces no output" "0" "$COUNT"
 
+# --- Test: execveat parsing ---
+echo "--- execveat parsing ---"
+> "$LOG_FILE"
+strace_line_to_event '[pid 77] execveat(AT_FDCWD, "/usr/bin/id", ["id"], 0x7ffd1234 /* 12 vars */, 0) = 0'
+LINE="$(cat "$LOG_FILE")"
+assert_contains "execveat pid extracted" '"pid":77' "$LINE"
+assert_contains "execveat binary is /usr/bin/id" '"binary":"/usr/bin/id"' "$LINE"
+assert_contains "execveat argv is id" '[\"id\"]' "$LINE"
+
+# --- Test: argv containing ] inside a quoted argument ---
+echo "--- argv with bracket inside string ---"
+> "$LOG_FILE"
+strace_line_to_event 'execve("/usr/bin/grep", ["grep", "[a-z]", "file"], 0x7ffe1234 /* 20 vars */) = 0'
+LINE="$(cat "$LOG_FILE")"
+assert_contains "argv preserves bracketed arg and trailing args" '[\"grep\", \"[a-z]\", \"file\"]' "$LINE"
+
+> "$LOG_FILE"
+strace_line_to_event 'execveat(3, "/usr/bin/grep", ["grep", "[0-9]", "a"], /* 12 vars */, 0) = 0'
+LINE="$(cat "$LOG_FILE")"
+assert_contains "execveat argv preserves bracketed arg with /* vars */" '[\"grep\", \"[0-9]\", \"a\"]' "$LINE"
+
+# --- Test: bounded FIFO write when STRACE_WRITE_FIFO=true ---
+echo "--- bounded FIFO write ---"
+DEAD_FIFO="$TMPDIR/dead-fifo"
+mkfifo "$DEAD_FIFO"
+rc=0
+STRACE_WRITE_FIFO="true" FIFO_PATH="$DEAD_FIFO" FIFO_WRITE_TIMEOUT=1 \
+  strace_line_to_event 'execve("/usr/bin/id", ["id"], 0) = 0' || rc=$?
+assert_eq "bounded FIFO write times out on readerless FIFO" "124" "$rc"
+STRACE_WRITE_FIFO=""
+
 # Cleanup
 rm -rf "$TMPDIR"
 

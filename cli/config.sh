@@ -7,6 +7,7 @@ source "$SCRIPT_DIR/lib/common.sh"
 source "$SCRIPT_DIR/lib/config.sh"
 source "$SCRIPT_DIR/lib/identity.sh"
 source "$SCRIPT_DIR/lib/runtime.sh"
+source "$SCRIPT_DIR/lib/env.sh"
 
 CARRANCA_HOME="${CARRANCA_HOME:-$HOME/.local/share/carranca}"
 STATE_BASE="${CARRANCA_STATE:-$HOME/.local/state/carranca}"
@@ -60,7 +61,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-[ -f ".carranca.yml" ] || carranca_die "No .carranca.yml found. Run 'carranca init' first."
+[ -f "$CARRANCA_CONFIG_FILE" ] || carranca_die "No $CARRANCA_CONFIG_FILE found. Run 'carranca init' first."
 [ -f ".carranca/Containerfile" ] || carranca_die "No .carranca/Containerfile found. Run 'carranca init' first."
 carranca_config_validate
 carranca_runtime_require
@@ -75,7 +76,7 @@ AUDIT_LOG="$STATE_BASE/config/$REPO_ID/history.jsonl"
 CONFIG_IMAGE="carranca-config-${SESSION_ID}"
 PROMPT_FILE="$CONFIG_STATE_DIR/prompt.txt"
 AGENT_NAME="$(carranca_config_resolve_agent_name "$SELECTED_AGENT")" || \
-  carranca_die "Configured agent not found in .carranca.yml: ${SELECTED_AGENT:-<default>}"
+  carranca_die "Configured agent not found in $CARRANCA_CONFIG_FILE: ${SELECTED_AGENT:-<default>}"
 AGENT_COMMAND="$(carranca_config_agent_field "$AGENT_NAME" command)"
 AGENT_ADAPTER="$(carranca_config_agent_field "$AGENT_NAME" adapter)"
 AGENT_DRIVER="$(carranca_config_agent_driver_for "$AGENT_NAME")"
@@ -84,8 +85,12 @@ HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 HOST_GROUPS="$(id -G)"
 AGENT_HOME="/home/carranca"
-AGENT_IDENTITY_FLAGS="$(carranca_runtime_agent_identity_flags "$HOST_UID" "$HOST_GID")"
-NETWORK="$(carranca_config_get_with_global runtime.network)"
+AGENT_IDENTITY_FLAGS_ARR=()
+_agent_id_raw="$(carranca_runtime_agent_identity_flags "$HOST_UID" "$HOST_GID")"
+if [ -n "$_agent_id_raw" ]; then
+  read -ra AGENT_IDENTITY_FLAGS_ARR <<< "$_agent_id_raw"
+fi
+NETWORK_MODE="$(carranca_config_network_mode)"
 CACHE_ENABLED="$(carranca_config_get_with_global volumes.cache)"
 CACHE_DIR="$STATE_BASE/cache/$REPO_ID"
 USER_SKILLS_DIR="$CONFIG_STATE_DIR/user-skills"
@@ -104,10 +109,9 @@ carranca_log info "Runtime: $CONTAINER_RUNTIME"
 carranca_log info "Config agent: $AGENT_NAME"
 carranca_log info "Config agent driver: ${AGENT_ADAPTER:-default} -> $AGENT_DRIVER"
 
-[ -z "$NETWORK" ] && NETWORK="true"
 [ -z "$CACHE_ENABLED" ] && CACHE_ENABLED="true"
 
-CACHE_FLAGS=""
+CACHE_FLAGS_ARR=()
 if [ "$CACHE_ENABLED" = "true" ]; then
   mkdir -p "$CACHE_DIR/home"
   _misowned="$(find "$CACHE_DIR/home" -maxdepth 1 -not -user "$HOST_UID" -print -quit 2>/dev/null || true)"
@@ -118,20 +122,20 @@ if [ "$CACHE_ENABLED" = "true" ]; then
       carranca_log warn "Or to reset: rm -rf $CACHE_DIR/home && mkdir -p $CACHE_DIR/home"
     fi
   fi
-  CACHE_FLAGS="-v $CACHE_DIR/home:$AGENT_HOME"
+  CACHE_FLAGS_ARR=(-v "$CACHE_DIR/home:$AGENT_HOME")
 fi
 
-EXTRA_GROUP_FLAGS=""
+EXTRA_GROUP_FLAGS_ARR=()
 for gid in $HOST_GROUPS; do
   [ "$gid" = "$HOST_GID" ] && continue
-  EXTRA_GROUP_FLAGS="$EXTRA_GROUP_FLAGS --group-add $gid"
+  EXTRA_GROUP_FLAGS_ARR+=(--group-add "$gid")
 done
 
 # Parse capability additions for the agent container
-CAP_ADD_FLAGS=""
+CAP_ADD_FLAGS_ARR=()
 while IFS= read -r cap; do
   [ -z "$cap" ] && continue
-  CAP_ADD_FLAGS="$CAP_ADD_FLAGS --cap-add $cap"
+  CAP_ADD_FLAGS_ARR+=(--cap-add "$cap")
 done < <(carranca_config_get_list_with_global runtime.cap_add 2>/dev/null || true)
 
 # --- Hardening flags (match carranca run sandbox) ---
@@ -139,19 +143,19 @@ done < <(carranca_config_get_list_with_global runtime.cap_add 2>/dev/null || tru
 # Capability drop (Phase 5.5)
 CAP_DROP_ALL="$(carranca_config_get_with_global runtime.cap_drop_all)"
 if [ -z "$CAP_DROP_ALL" ]; then CAP_DROP_ALL="true"; fi
-CAP_DROP_FLAG=""
+CAP_DROP_FLAGS_ARR=()
 if [ "$CAP_DROP_ALL" = "true" ]; then
-  CAP_DROP_FLAG="--cap-drop ALL"
+  CAP_DROP_FLAGS_ARR=(--cap-drop ALL)
 fi
 
 # Read-only root filesystem (Phase 5.4)
 READ_ONLY="$(carranca_config_get_with_global runtime.read_only)"
 if [ -z "$READ_ONLY" ]; then READ_ONLY="true"; fi
-READ_ONLY_FLAGS=""
+READ_ONLY_FLAGS_ARR=()
 if [ "$READ_ONLY" = "true" ]; then
-  READ_ONLY_FLAGS="--read-only --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run"
+  READ_ONLY_FLAGS_ARR=(--read-only --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run)
   if [ "$CACHE_ENABLED" != "true" ]; then
-    READ_ONLY_FLAGS="$READ_ONLY_FLAGS --tmpfs $AGENT_HOME"
+    READ_ONLY_FLAGS_ARR+=(--tmpfs "$AGENT_HOME")
   fi
 fi
 
@@ -159,24 +163,35 @@ fi
 SECCOMP_PROFILE="$(carranca_config_get_with_global runtime.seccomp_profile)"
 if [ -z "$SECCOMP_PROFILE" ]; then SECCOMP_PROFILE="default"; fi
 APPARMOR_PROFILE="$(carranca_config_get_with_global runtime.apparmor_profile)"
-SECCOMP_FLAG=""
-APPARMOR_FLAG=""
+carranca_seccomp_build_flags_array "$SECCOMP_PROFILE" "$CARRANCA_HOME"
+APPARMOR_FLAGS_ARR=()
 if [ "$(uname -s)" = "Linux" ]; then
-  case "$SECCOMP_PROFILE" in
-    default)   SECCOMP_FLAG="--security-opt seccomp=$CARRANCA_HOME/runtime/security/seccomp-agent.json" ;;
-    unconfined) SECCOMP_FLAG="--security-opt seccomp=unconfined" ;;
-    /*)        SECCOMP_FLAG="--security-opt seccomp=$SECCOMP_PROFILE" ;;
-  esac
   if [ -n "$APPARMOR_PROFILE" ] && [ "$APPARMOR_PROFILE" != "unconfined" ]; then
-    APPARMOR_FLAG="--security-opt apparmor=$APPARMOR_PROFILE"
+    APPARMOR_FLAGS_ARR=(--security-opt "apparmor=$APPARMOR_PROFILE")
   elif [ "$APPARMOR_PROFILE" = "unconfined" ]; then
-    APPARMOR_FLAG="--security-opt apparmor=unconfined"
+    APPARMOR_FLAGS_ARR=(--security-opt apparmor=unconfined)
   fi
 fi
 
-NETWORK_FLAG=""
-if [ "$NETWORK" = "false" ]; then
-  NETWORK_FLAG="--network=none"
+NETWORK_FLAGS_ARR=()
+case "$NETWORK_MODE" in
+  none)
+    NETWORK_FLAGS_ARR=(--network=none)
+    ;;
+  filtered)
+    carranca_log warn "Network policy: filtered mode not supported in carranca config — using --network=none"
+    NETWORK_FLAGS_ARR=(--network=none)
+    ;;
+esac
+
+# --- Environment variables for config agent ---
+
+AGENT_ENV_FLAGS_ARR=()
+if carranca_env_validate; then
+  carranca_env_build_flags_array
+  if [ "${#CARRANCA_ENV_FLAGS_ARR[@]}" -gt 0 ]; then
+    AGENT_ENV_FLAGS_ARR=("${CARRANCA_ENV_FLAGS_ARR[@]}")
+  fi
 fi
 
 USER_SKILLS_MOUNT="$USER_SKILLS_DIR"
@@ -184,9 +199,9 @@ if [ -d "$WORKSPACE/.carranca/skills/user" ]; then
   USER_SKILLS_MOUNT="$WORKSPACE/.carranca/skills/user"
 fi
 
-TTY_FLAGS="-i"
+TTY_FLAGS_ARR=(-i)
 if [ -t 0 ]; then
-  TTY_FLAGS="-it"
+  TTY_FLAGS_ARR=(-it)
 fi
 
 cat > "$PROMPT_FILE" <<'EOF'
@@ -263,16 +278,15 @@ awk '
   allowed && section == "runtime" && /^  [a-zA-Z]/ && !/^[ \t]+network/ { in_network_block = 0 }
 
   allowed { print }
-' "$WORKSPACE/.carranca.yml" > "$REDACTED_CONFIG"
+' "$CARRANCA_CONFIG_FILE" > "$REDACTED_CONFIG"
 
 carranca_log info "Building agent image..."
 carranca_runtime_build -q -t "$CONFIG_IMAGE" -f ".carranca/Containerfile" ".carranca" >/dev/null
 
 carranca_log info "Generating proposal with the bound agent and confiskill..."
-# shellcheck disable=SC2086
-carranca_runtime_run $TTY_FLAGS --rm \
+carranca_runtime_run "${TTY_FLAGS_ARR[@]}" --rm \
   --name "carranca-config-${SESSION_ID}" \
-  $AGENT_IDENTITY_FLAGS \
+  ${AGENT_IDENTITY_FLAGS_ARR[@]+"${AGENT_IDENTITY_FLAGS_ARR[@]}"} \
   -v "$WORKSPACE:/workspace:ro" \
   -v "$REDACTED_CONFIG:/workspace/.carranca.yml:ro" \
   -v "$PROPOSAL_DIR:/proposal:rw" \
@@ -282,17 +296,18 @@ carranca_runtime_run $TTY_FLAGS --rm \
   -v "$CARRANCA_HOME/runtime/config-runner.sh:/tmp/carranca-config-runner.sh:ro" \
   -e "HOME=$AGENT_HOME" \
   -e "USER=carranca" \
-  $CACHE_FLAGS \
-  $EXTRA_GROUP_FLAGS \
-  $CAP_DROP_FLAG \
-  $CAP_ADD_FLAGS \
-  $READ_ONLY_FLAGS \
-  $SECCOMP_FLAG \
-  $APPARMOR_FLAG \
+  ${CACHE_FLAGS_ARR[@]+"${CACHE_FLAGS_ARR[@]}"} \
+  ${EXTRA_GROUP_FLAGS_ARR[@]+"${EXTRA_GROUP_FLAGS_ARR[@]}"} \
+  ${CAP_DROP_FLAGS_ARR[@]+"${CAP_DROP_FLAGS_ARR[@]}"} \
+  ${CAP_ADD_FLAGS_ARR[@]+"${CAP_ADD_FLAGS_ARR[@]}"} \
+  ${READ_ONLY_FLAGS_ARR[@]+"${READ_ONLY_FLAGS_ARR[@]}"} \
+  ${SECCOMP_FLAGS_ARR[@]+"${SECCOMP_FLAGS_ARR[@]}"} \
+  ${APPARMOR_FLAGS_ARR[@]+"${APPARMOR_FLAGS_ARR[@]}"} \
+  ${AGENT_ENV_FLAGS_ARR[@]+"${AGENT_ENV_FLAGS_ARR[@]}"} \
   -e "CARRANCA_AGENT_COMMAND=$AGENT_COMMAND" \
   -e "CARRANCA_AGENT_DRIVER=$AGENT_DRIVER" \
   -e "CARRANCA_CONFIG_PROMPT_FILE=/carranca-config/prompt.txt" \
-  $NETWORK_FLAG \
+  ${NETWORK_FLAGS_ARR[@]+"${NETWORK_FLAGS_ARR[@]}"} \
   --entrypoint /bin/bash \
   "$CONFIG_IMAGE" /tmp/carranca-config-runner.sh
 
@@ -301,13 +316,19 @@ carranca_runtime_run $TTY_FLAGS --rm \
 [ -f "$PROPOSAL_DIR/rationale.txt" ] || carranca_die "Configurator did not produce a rationale"
 [ -f "$PROPOSAL_DIR/detected-stack.txt" ] || carranca_die "Configurator did not produce a detected stack summary"
 
-carranca_config_validate "$PROPOSAL_DIR/.carranca.yml" >/dev/null
+MERGED_CONFIG="$CONFIG_STATE_DIR/merged-carranca.yml"
+carranca_config_merge_proposal "$CARRANCA_CONFIG_FILE" "$PROPOSAL_DIR/.carranca.yml" "$MERGED_CONFIG" || \
+  carranca_die "Failed to merge proposed config with $CARRANCA_CONFIG_FILE"
+
+carranca_config_validate "$MERGED_CONFIG" >/dev/null
+grep -q 'COPY lib/json.sh /usr/local/bin/lib/json.sh' "$PROPOSAL_DIR/Containerfile" || \
+  carranca_die "Proposed Containerfile is invalid: missing lib/json.sh copy step"
 grep -q 'COPY shell-wrapper.sh /usr/local/bin/shell-wrapper.sh' "$PROPOSAL_DIR/Containerfile" || \
   carranca_die "Proposed Containerfile is invalid: missing shell-wrapper copy step"
 grep -q 'ENTRYPOINT \["/usr/local/bin/shell-wrapper.sh"\]' "$PROPOSAL_DIR/Containerfile" || \
   carranca_die "Proposed Containerfile is invalid: missing shell-wrapper entrypoint"
 
-CONFIG_DIFF="$(diff -u .carranca.yml "$PROPOSAL_DIR/.carranca.yml" || true)"
+CONFIG_DIFF="$(diff -u "$CARRANCA_CONFIG_FILE" "$MERGED_CONFIG" || true)"
 CONTAINER_DIFF="$(diff -u .carranca/Containerfile "$PROPOSAL_DIR/Containerfile" || true)"
 
 echo ""
@@ -354,7 +375,7 @@ else
   esac
 fi
 
-cp "$PROPOSAL_DIR/.carranca.yml" ".carranca.yml"
+cp "$MERGED_CONFIG" "$CARRANCA_CONFIG_FILE"
 cp "$PROPOSAL_DIR/Containerfile" ".carranca/Containerfile"
 
 carranca_log ok "Applied configurator proposal."

@@ -117,24 +117,24 @@ observability:
 | `agents[].adapter` | No | `default` | Adapter selection: `default`, `claude`, `codex`, `opencode`, or `stdin` |
 | `runtime.engine` | No | `auto` | Runtime engine: `auto`, `docker`, or `podman` |
 | `runtime.network` | No | `true` | Boolean `true`/`false` or object with `default`/`allow` keys. `false` adds `--network=none`. Object form enables fine-grained network filtering via iptables |
-| `runtime.network.default` | No | — | Network policy default: must be `deny`. Presence of this key switches to filtered mode with iptables OUTPUT DROP + allow-list. Requires yq |
-| `runtime.network.allow` | No | — | List of `host:port` entries allowed through the firewall (e.g., `*.anthropic.com:443`). Requires yq |
-| `runtime.extra_flags` | No | — | Extra flags appended to the agent container `run` command |
+| `runtime.network.default` | No | — | Network policy default: must be `deny`. Presence of this key switches to filtered mode with iptables OUTPUT DROP + allow-list. Requires Mike Farah's Go `yq` v4 (Python `yq` is automatically ignored in favor of the awk fallback) |
+| `runtime.network.allow` | No | — | List of exact `host:port`, `IPv4:port`, or `[IPv6]:port` entries allowed through the firewall (e.g., `api.anthropic.com:443`). Wildcards (`*.`) are rejected. Requires Mike Farah's Go `yq` v4 |
+| `runtime.extra_flags` | No | — | Extra flags appended to the agent container `run` command (`--user` and `--tmpfs` require `--trust-repo-flags`) |
 | `runtime.logger_extra_flags` | No | — | Extra flags appended to the logger container `run` command |
-| `runtime.seccomp_profile` | No | `default` | Seccomp profile for agent container. `default` (denylist — blocks dangerous syscalls, auto-permits new ones). `strict` (allowlist — only permits needed syscalls, tighter but may need operator tuning). `unconfined` disables seccomp. Absolute path for custom profile. Linux only |
+| `runtime.seccomp_profile` | No | `default` | Seccomp profile for agent container. `default` uses the container runtime's built-in allowlist profile (not a custom denylist). `strict` uses Carranca's tighter allowlist (`runtime/security/seccomp-strict.json`), which may need operator tuning. `unconfined` disables seccomp. Absolute path for custom profile. Linux only |
 | `runtime.apparmor_profile` | No | — | AppArmor profile name for agent container. Must be pre-loaded via `apparmor_parser -r`. `unconfined` to disable. Empty (default) uses runtime default. Linux only |
 | `runtime.cap_drop_all` | No | `true` | When `true`, drops all Linux capabilities from the agent container via `--cap-drop ALL`. `cap_add` becomes a strict allowlist applied after the drop |
 | `runtime.read_only` | No | `true` | When `true`, runs agent container with `--read-only` root filesystem. `/tmp`, `/var/tmp`, `/run` get tmpfs mounts. `/workspace`, `/fifo`, and cache home are unaffected. When cache is disabled, `/home/carranca` gets a tmpfs mount |
 | `runtime.cap_add` | No | — | List of Linux capabilities added to the agent container via `--cap-add`. When `cap_drop_all` is `true` (default), these are the only capabilities the agent has |
 | `volumes.cache` | No | `true` | Persists `/home/carranca` under `~/.local/state/carranca/cache/<repo-id>/home/` |
 | `volumes.extra` | No | — | Extra bind mounts added only to the agent container |
-| `policy.docs_before_code` | No | — | `warn`, `enforce`, or `off`. When `warn` or `enforce`, injects git pre-commit hooks. `enforce` blocks commits that modify code without documentation |
-| `policy.tests_before_impl` | No | — | `warn`, `enforce`, or `off`. When `warn` or `enforce`, injects git pre-commit hooks. `enforce` blocks commits that modify implementation without tests |
-| `policy.max_duration` | No | — | Seconds; logger removes FIFO after this wall-clock limit, triggering agent fail-closed exit. `0` or absent means no limit |
-| `policy.resource_limits.memory` | No | — | Container memory limit (e.g., `2g`, `512m`). Passed as `--memory` to agent container. Requires yq |
-| `policy.resource_limits.cpus` | No | — | CPU limit (e.g., `2.0`). Passed as `--cpus` to agent container. Requires yq |
-| `policy.resource_limits.pids` | No | — | Max number of processes. Passed as `--pids-limit` to agent container. Requires yq |
-| `policy.filesystem.enforce_watched_paths` | No | `false` | When `true`, `watched_paths` directories and files are bind-mounted read-only. Requires yq |
+| `policy.docs_before_code` | No | — | `warn`, `enforce`, or `off`. Cooperative pre-commit guardrail (bypassable by an adversarial agent). When `warn` or `enforce`, injects git pre-commit hooks; `enforce` asks the hook to block commits that modify code without documentation |
+| `policy.tests_before_impl` | No | — | `warn`, `enforce`, or `off`. Cooperative pre-commit guardrail (bypassable by an adversarial agent). When `warn` or `enforce`, injects git pre-commit hooks; `enforce` asks the hook to block commits that modify implementation without tests |
+| `policy.max_duration` | No | — | Seconds; host-side supervisor enforces the wall-clock limit via `rm -f` on the agent container (`exit 124`), in addition to the logger timer. `0` or absent means no limit |
+| `policy.resource_limits.memory` | No | — | Container memory limit (e.g., `2g`, `512m`). Passed as `--memory` to agent container. Requires Mike Farah's Go `yq` v4 |
+| `policy.resource_limits.cpus` | No | — | CPU limit (e.g., `2.0`). Passed as `--cpus` to agent container. Requires Mike Farah's Go `yq` v4 |
+| `policy.resource_limits.pids` | No | — | Max number of processes. Passed as `--pids-limit` to agent container. Requires Mike Farah's Go `yq` v4 |
+| `policy.filesystem.enforce_watched_paths` | No | `false` | When `true`, `watched_paths` directories and files are bind-mounted read-only. Requires Mike Farah's Go `yq` v4 |
 | `watched_paths` | No | — | File events matching watched patterns are tagged with `"watched":true` in session logs |
 | `observability.resource_interval` | No | `10` | Seconds between cgroup resource samples; `0` disables |
 | `observability.execve_tracing` | No | `false` | Enable strace-based execve tracing in the logger; adds `CAP_SYS_PTRACE` to logger. Not required when `independent_observer` is enabled (the observer always traces) |
@@ -147,7 +147,7 @@ observability:
 | `orchestration.merge` | No | `carry` | Pipeline workspace merge: `carry` (next agent sees previous changes) or `discard` (each agent gets original workspace) |
 | `environment.passthrough` | No | — | List of host environment variable names to forward to the agent container. Only vars that exist in the host env are passed; missing vars are skipped with a warning |
 | `environment.env_file` | No | — | Path to a `.env` file on the host. Supports `~` expansion. Standard format: `KEY=VALUE`, optional `export` prefix, `#` comments, quoted values. File must exist if configured |
-| `environment.vars` | No | — | Map of environment variables defined directly in the config (e.g., `MY_VAR: value`). Requires yq for map parsing; awk fallback supports simple `key: value` pairs |
+| `environment.vars` | No | — | Map of environment variables defined directly in the config (e.g., `MY_VAR: value`). Requires Mike Farah's Go `yq` v4 for full map parsing; awk fallback supports simple `key: value` pairs |
 
 ### Runtime resolution
 
@@ -353,6 +353,14 @@ Mount behavior differs from `carranca run`:
 - user-managed skills come from `.carranca/skills/user/` when present and are
   mounted at `/user-skills`
 - the workspace is mounted read-only
+- filtered network mode (`runtime.network` object form) fails closed to
+  `--network=none` during `carranca config`
+
+Redacted sections in `.carranca.yml` (`policy`, `watched_paths`, `observability`,
+`orchestration`, `environment`, and `runtime.network` allowlist objects) are
+stripped before exposing the config to the config agent, then **preserved and
+merged back** when applying the proposal so operator-defined security controls
+are not overwritten.
 
 `carranca config` uses the same TTY rule as `run`: `-it` when stdin is a TTY,
 `-i` otherwise.
