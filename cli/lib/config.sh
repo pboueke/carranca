@@ -8,7 +8,8 @@ _CARRANCA_HAS_YQ=""
 
 carranca_config_has_yq() {
   if [ -z "$_CARRANCA_HAS_YQ" ]; then
-    if command -v yq >/dev/null 2>&1; then
+    if command -v yq >/dev/null 2>&1 && \
+       [ "$(printf 'a: 1\n' | yq eval '.a' - 2>/dev/null || true)" = "1" ]; then
       _CARRANCA_HAS_YQ="yes"
     else
       _CARRANCA_HAS_YQ="no"
@@ -287,6 +288,11 @@ carranca_config_agent_names() {
 
   [ -f "$file" ] || return 1
 
+  if carranca_config_has_yq; then
+    yq eval '(.agents // [])[] | .name // ""' "$file" 2>/dev/null
+    return
+  fi
+
   awk '
     /^agents:/ { in_agents=1; next }
     in_agents && /^[^ ]/ { in_agents=0 }
@@ -349,6 +355,14 @@ carranca_config_agent_field_by_index() {
   local val
 
   [ -f "$file" ] || return 1
+
+  if carranca_config_has_yq; then
+    val="$(yq eval ".agents[$index].$field" "$file" 2>/dev/null)"
+    if [ "$val" != "null" ] && [ -n "$val" ]; then
+      printf '%s' "$val"
+    fi
+    return 0
+  fi
 
   val="$(awk -v target="$index" -v field="$field" '
     /^agents:/ { in_agents=1; next }
@@ -438,28 +452,55 @@ carranca_config_agent_driver_for() {
   esac
 }
 
-# Detect network config mode: "full", "none", or "filtered".
-# "full"     — runtime.network: true (or absent)
-# "none"     — runtime.network: false
-# "filtered" — runtime.network.default: deny with allow-list
-carranca_config_network_mode() {
-  local file="${1:-$CARRANCA_CONFIG_FILE}"
+# Helper: inspect a single config file for network mode.
+# Prints "filtered", "none", or "full" and returns 0 if runtime.network is
+# configured in $file; returns 1 if runtime.network is absent.
+_carranca_config_network_mode_file() {
+  local file="$1"
+  local net_default net_val
 
-  # Check if runtime.network.default exists and is "deny" (object form)
-  local net_default
+  [ -f "$file" ] || return 1
+
   net_default="$(carranca_config_get runtime.network.default "$file" 2>/dev/null || true)"
   if [ "$net_default" = "deny" ]; then
     printf '%s' "filtered"
     return 0
   fi
 
-  # Boolean form
-  local net_val
   net_val="$(carranca_config_get runtime.network "$file" 2>/dev/null || true)"
   case "$net_val" in
-    false) printf '%s' "none" ;;
-    *)     printf '%s' "full" ;;
+    false)
+      printf '%s' "none"
+      return 0
+      ;;
+    "")
+      if [ -n "$net_default" ]; then
+        printf '%s' "full"
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      printf '%s' "full"
+      return 0
+      ;;
   esac
+}
+
+# Detect network config mode: "full", "none", or "filtered".
+# "full"     — runtime.network: true (or absent)
+# "none"     — runtime.network: false
+# "filtered" — runtime.network.default: deny with allow-list
+# When called without an explicit file argument, falls back to $CARRANCA_GLOBAL_CONFIG.
+carranca_config_network_mode() {
+  if [ "$#" -gt 0 ] && [ -n "$1" ]; then
+    _carranca_config_network_mode_file "$1" || printf '%s' "full"
+    return 0
+  fi
+
+  _carranca_config_network_mode_file "$CARRANCA_CONFIG_FILE" && return 0
+  _carranca_config_network_mode_file "$CARRANCA_GLOBAL_CONFIG" && return 0
+  printf '%s' "full"
 }
 
 # Validate configuration values for correctness and safety.
@@ -484,12 +525,12 @@ carranca_config_validate_values() {
     esac
   fi
 
-  # --- policy.max_duration: must be a positive integer ---
+  # --- policy.max_duration: must be a non-negative integer (0 = no limit) ---
   local max_dur
   max_dur="$(carranca_config_get policy.max_duration "$file" 2>/dev/null || true)"
   if [ -n "$max_dur" ]; then
-    if ! [[ "$max_dur" =~ ^[1-9][0-9]*$ ]]; then
-      carranca_die "Invalid policy.max_duration value '$max_dur' in $file — must be a positive integer (seconds)"
+    if ! [[ "$max_dur" =~ ^[0-9]+$ ]]; then
+      carranca_die "Invalid policy.max_duration value '$max_dur' in $file — must be a non-negative integer (seconds, 0 = no limit)"
     fi
   fi
 
@@ -564,8 +605,14 @@ carranca_config_validate() {
   fi
 
   engine="$(carranca_config_get runtime.engine "$file")"
-  if [ -n "$engine" ] && ! carranca_runtime_validate_engine "$engine"; then
-    carranca_die "Unsupported runtime.engine in $file: $engine (expected auto, docker, or podman)"
+  if [ -n "$engine" ]; then
+    if ! declare -F carranca_runtime_validate_engine >/dev/null 2>&1; then
+      # shellcheck source=runtime.sh
+      source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime.sh"
+    fi
+    if ! carranca_runtime_validate_engine "$engine"; then
+      carranca_die "Unsupported runtime.engine in $file: $engine (expected auto, docker, or podman)"
+    fi
   fi
 
   if ! carranca_config_check_parser_compatibility "$file"; then
@@ -578,4 +625,162 @@ carranca_config_validate() {
   if declare -F carranca_env_validate >/dev/null 2>&1; then
     carranca_env_validate "$file" || carranca_die "Environment configuration validation failed"
   fi
+}
+
+# Merge a config agent proposal with the original config file.
+# Takes allowed sections (agents, runtime, volumes) from proposed_yml,
+# preserves all other top-level sections from original_yml (policy,
+# watched_paths, observability, orchestration, environment, etc.), and
+# preserves original runtime.network if it was an object (default/allow).
+# Usage: carranca_config_merge_proposal <original_yml> <proposed_yml> <output_yml>
+carranca_config_merge_proposal() {
+  local original_yml="$1"
+  local proposed_yml="$2"
+  local output_yml="$3"
+
+  [ -f "$original_yml" ] || return 1
+  [ -f "$proposed_yml" ] || return 1
+  [ -n "$output_yml" ] || return 1
+
+  mkdir -p "$(dirname "$output_yml")"
+  local tmp_out
+  tmp_out="$(mktemp "$(dirname "$output_yml")/.merge.XXXXXX")"
+
+  if carranca_config_has_yq; then
+    local orig_net_type
+    orig_net_type="$(yq eval '.runtime.network | type' "$original_yml" 2>/dev/null || true)"
+
+    if [ "$orig_net_type" = "!!map" ]; then
+      if ! yq eval-all '
+        (select(fileIndex == 0) | .runtime.network) as $net |
+        (select(fileIndex == 0) | del(.agents, .runtime, .volumes)) as $kept |
+        (select(fileIndex == 1) | pick(["agents", "runtime", "volumes"])) as $allowed |
+        ($allowed *+ $kept) | .runtime.network = $net
+      ' "$original_yml" "$proposed_yml" > "$tmp_out"; then
+        rm -f "$tmp_out"
+        return 1
+      fi
+    else
+      if ! yq eval-all '
+        (select(fileIndex == 0) | del(.agents, .runtime, .volumes)) as $kept |
+        (select(fileIndex == 1) | pick(["agents", "runtime", "volumes"])) as $allowed |
+        ($allowed *+ $kept)
+      ' "$original_yml" "$proposed_yml" > "$tmp_out"; then
+        rm -f "$tmp_out"
+        return 1
+      fi
+    fi
+  else
+    if ! awk '
+      function emit_net_block(    i) {
+        for (i = 1; i <= net_count; i++) {
+          print net_block[i]
+        }
+      }
+
+      # Pass 1: read original_yml
+      NR == FNR {
+        if ($0 ~ /^[a-zA-Z_][a-zA-Z0-9_]*:/) {
+          orig_sec = $0
+          sub(/:.*/, "", orig_sec)
+          orig_in_runtime = (orig_sec == "runtime")
+          orig_in_net = 0
+          orig_keep = (orig_sec != "agents" && orig_sec != "runtime" && orig_sec != "volumes")
+        }
+
+        if (orig_keep) {
+          kept_lines[++kept_count] = $0
+        }
+
+        if (orig_in_runtime) {
+          if (!orig_in_net && $0 ~ /^[[:space:]]+network:[[:space:]]*(#.*)?$/) {
+            orig_in_net = 1
+            match($0, /^[[:space:]]*/)
+            net_indent_len = RLENGTH
+            net_block[++net_count] = $0
+            next
+          }
+          if (orig_in_net) {
+            if ($0 !~ /^[[:space:]]*$/) {
+              match($0, /^[[:space:]]*/)
+              if (RLENGTH <= net_indent_len) {
+                orig_in_net = 0
+              } else {
+                if ($0 ~ /^[[:space:]]+(default|allow):/) {
+                  has_orig_net_obj = 1
+                }
+                net_block[++net_count] = $0
+              }
+            }
+          }
+        }
+        next
+      }
+
+      # Pass 2: read proposed_yml
+      {
+        if ($0 ~ /^[a-zA-Z_][a-zA-Z0-9_]*:/) {
+          if (prop_sec == "runtime" && has_orig_net_obj && !injected_net) {
+            emit_net_block()
+            injected_net = 1
+          }
+          prop_sec = $0
+          sub(/:.*/, "", prop_sec)
+          prop_keep = (prop_sec == "agents" || prop_sec == "runtime" || prop_sec == "volumes")
+          prop_in_net = 0
+          if (prop_sec == "runtime") {
+            saw_prop_runtime = 1
+          }
+        }
+
+        if (!prop_keep) {
+          next
+        }
+
+        if (prop_sec == "runtime") {
+          if (!prop_in_net && $0 ~ /^[[:space:]]+network:/) {
+            if (has_orig_net_obj) {
+              prop_in_net = 1
+              match($0, /^[[:space:]]*/)
+              prop_net_indent = RLENGTH
+              emit_net_block()
+              injected_net = 1
+              next
+            }
+          }
+          if (prop_in_net) {
+            if ($0 !~ /^[[:space:]]*$/) {
+              match($0, /^[[:space:]]*/)
+              if (RLENGTH <= prop_net_indent) {
+                prop_in_net = 0
+              } else {
+                next
+              }
+            } else {
+              next
+            }
+          }
+        }
+
+        print $0
+      }
+
+      END {
+        if (has_orig_net_obj && !injected_net) {
+          if (!saw_prop_runtime) {
+            print "runtime:"
+          }
+          emit_net_block()
+        }
+        for (i = 1; i <= kept_count; i++) {
+          print kept_lines[i]
+        }
+      }
+    ' "$original_yml" "$proposed_yml" > "$tmp_out"; then
+      rm -f "$tmp_out"
+      return 1
+    fi
+  fi
+
+  mv -f "$tmp_out" "$output_yml"
 }

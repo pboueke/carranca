@@ -44,8 +44,18 @@ name="$(carranca_repo_name)"
 expected_name="$(basename "$TMPDIR_A")"
 assert_eq "repo_name matches directory basename" "$expected_name" "$name"
 
+# Test local-only git repo returns same repo_id from root and nested subdirectory
+TMPDIR_LOCAL="$(mktemp -d)"
+cd "$TMPDIR_LOCAL"
+git init --quiet
+mkdir -p nested/deep/dir
+id_root="$(carranca_repo_id)"
+cd "$TMPDIR_LOCAL/nested/deep/dir"
+id_nested="$(carranca_repo_id)"
+assert_eq "local-only git repo returns same repo_id from nested subdirectory" "$id_root" "$id_nested"
+
 # Cleanup
-rm -rf "$TMPDIR_A" "$TMPDIR_B"
+rm -rf "$TMPDIR_A" "$TMPDIR_B" "$TMPDIR_LOCAL"
 
 echo ""
 print_results

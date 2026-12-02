@@ -575,10 +575,17 @@ _start_resource_sampler() {
   local cgroup_dir=""
 
   # Wait up to 15s for the resolved container ID file from run.sh
-  local id_file="/state/agent-container-id"
+  local scoped_id_file="/state/${SESSION_ID}.agent-container-id"
+  local legacy_id_file="/state/agent-container-id"
   local attempts=0
   while [ "$attempts" -lt 15 ]; do
-    if [ -f "$id_file" ]; then
+    local id_file=""
+    if [ -f "$scoped_id_file" ]; then
+      id_file="$scoped_id_file"
+    elif [ -f "$legacy_id_file" ]; then
+      id_file="$legacy_id_file"
+    fi
+    if [ -n "$id_file" ]; then
       local resolved_id
       resolved_id="$(cat "$id_file" 2>/dev/null)"
       if [ -n "$resolved_id" ]; then

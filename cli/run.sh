@@ -454,30 +454,6 @@ carranca_log info "Repo: $REPO_NAME ($REPO_ID)"
 carranca_log info "Runtime: $CONTAINER_RUNTIME"
 carranca_log info "Log: $STATE_DIR/$SESSION_ID.jsonl"
 
-# --- Multi-agent orchestration (Phase 6.2) ---
-# If orchestration config exists and multiple agents are configured,
-# delegate to the orchestrator instead of single-agent mode.
-
-ORCH_MODE_CONFIG="$(carranca_config_get orchestration.mode 2>/dev/null || true)"
-AGENT_COUNT="$(carranca_config_agent_count)"
-
-if [ -n "$ORCH_MODE_CONFIG" ] && [ "$AGENT_COUNT" -ge 2 ]; then
-  source "$SCRIPT_DIR/lib/orchestrator.sh"
-  carranca_log info "Orchestration: $ORCH_MODE_CONFIG ($AGENT_COUNT agents)"
-
-  ORCH_EXIT=0
-  carranca_orchestrate_session || ORCH_EXIT=$?
-  carranca_workspace_cleanup 2>/dev/null || true
-  exit "$ORCH_EXIT"
-fi
-
-carranca_log info "Agent: $SELECTED_AGENT_NAME ($AGENT_COMMAND)"
-
-# --- Build images and create FIFO ---
-
-carranca_lifecycle_build_images
-carranca_lifecycle_create_fifo
-
 # --- Create persistent cache (survives across sessions) ---
 #
 # Agents store auth, config, and session data in their home directory
@@ -524,8 +500,6 @@ if [ -d "$WORKSPACE/.carranca/skills/user" ]; then
   SKILL_MOUNT_FLAGS_ARR+=(-v "$WORKSPACE/.carranca/skills/user:/user-skills:ro")
 fi
 
-# --- Cleanup handler ---
-
 # When independent observer is active, the agent gets its own PID namespace
 # and the logger doesn't need SYS_PTRACE (observer handles tracing).
 PID_NS_FLAGS_ARR=()
@@ -547,6 +521,13 @@ if [ "${SECRET_MONITORING:-}" = "true" ]; then
   SECRETMON_CAP_FLAGS_ARR=(--cap-add SYS_ADMIN)
 fi
 
+NETWORK_FLAGS_ARR=()
+if [ "$NETWORK" = "false" ]; then
+  NETWORK_FLAGS_ARR=(--network=none)
+fi
+
+# --- Cleanup handler ---
+
 SESSION_CLEANED_UP=0
 
 _cleanup() {
@@ -556,8 +537,40 @@ _cleanup() {
   SESSION_CLEANED_UP=1
   carranca_log info "Stopping session..."
   carranca_session_stop "$SESSION_ID" "$STATE_DIR"
+  if declare -F carranca_workspace_cleanup >/dev/null 2>&1; then
+    carranca_workspace_cleanup 2>/dev/null || true
+  fi
 }
 trap _cleanup SIGINT SIGTERM EXIT
+
+if [ -n "$DEGRADATION_WARNINGS" ]; then
+  carranca_log warn "Security features degraded in current runtime:"
+  printf '%b' "$DEGRADATION_WARNINGS" >&2
+fi
+
+# --- Multi-agent orchestration (Phase 6.2) ---
+# If orchestration config exists and multiple agents are configured,
+# delegate to the orchestrator instead of single-agent mode.
+
+ORCH_MODE_CONFIG="$(carranca_config_get orchestration.mode 2>/dev/null || true)"
+AGENT_COUNT="$(carranca_config_agent_count)"
+
+if [ -n "$ORCH_MODE_CONFIG" ] && [ "$AGENT_COUNT" -ge 2 ]; then
+  source "$SCRIPT_DIR/lib/orchestrator.sh"
+  carranca_log info "Orchestration: $ORCH_MODE_CONFIG ($AGENT_COUNT agents)"
+
+  ORCH_EXIT=0
+  carranca_orchestrate_session || ORCH_EXIT=$?
+  carranca_workspace_cleanup 2>/dev/null || true
+  exit "$ORCH_EXIT"
+fi
+
+carranca_log info "Agent: $SELECTED_AGENT_NAME ($AGENT_COMMAND)"
+
+# --- Build images and create FIFO ---
+
+carranca_lifecycle_build_images
+carranca_lifecycle_create_fifo
 
 # --- Start logger, wait for FIFO, start observer ---
 
@@ -566,16 +579,6 @@ carranca_lifecycle_wait_fifo
 carranca_lifecycle_start_observer
 
 # --- Run agent interactively ---
-
-NETWORK_FLAGS_ARR=()
-if [ "$NETWORK" = "false" ]; then
-  NETWORK_FLAGS_ARR=(--network=none)
-fi
-
-if [ -n "$DEGRADATION_WARNINGS" ]; then
-  carranca_log warn "Security features degraded in current runtime:"
-  printf '%b' "$DEGRADATION_WARNINGS" >&2
-fi
 
 carranca_log ok "Agent ready — entering interactive session"
 echo ""

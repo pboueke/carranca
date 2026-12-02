@@ -110,13 +110,20 @@ carranca_session_stop() {
   # Clean up temporary session state artifacts
   if [ -n "$state_dir" ] && [ -d "$state_dir" ]; then
     rm -rf "$state_dir/${session_id}.carranca-overlay"
-    local overlay_dir
-    for overlay_dir in "$state_dir/${session_id}-"*.carranca-overlay; do
-      [ -e "$overlay_dir" ] || continue
-      rm -rf "$overlay_dir"
+    local artifact
+    for artifact in \
+      "$state_dir/${session_id}-"*.carranca-overlay \
+      "$state_dir/${session_id}-"*.agent-container-id \
+      "$state_dir/${session_id}-"*.agent-host-pid \
+      "$state_dir/${session_id}-"*.observer-token \
+      "$state_dir/.${session_id}-"*.host-*; do
+      [ -e "$artifact" ] || continue
+      rm -rf "$artifact"
     done
     rm -f \
       "$state_dir/${session_id}.observer-token" \
+      "$state_dir/${session_id}.agent-container-id" \
+      "$state_dir/${session_id}.agent-host-pid" \
       "$state_dir/.${session_id}.host-timeout" \
       "$state_dir/.${session_id}.host-logger-lost" \
       "$state_dir/agent-container-id" \

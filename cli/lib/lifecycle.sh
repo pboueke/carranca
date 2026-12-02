@@ -126,7 +126,7 @@ carranca_lifecycle_start_observer() {
 # The host PID is written for the observer's fallback when cgroup-based
 # PID discovery fails (common with rootless Podman on cgroup v2).
 # Uses a single inspect call to avoid extra podman lock contention.
-# Globals: AGENT_CONTAINER_NAME, STATE_DIR
+# Globals: AGENT_CONTAINER_NAME, STATE_DIR, SESSION_ID
 carranca_lifecycle_resolve_agent_id() {
   local attempts=0
   while [ "$attempts" -lt 30 ]; do
@@ -136,9 +136,9 @@ carranca_lifecycle_resolve_agent_id() {
       local cid="${info%%|*}"
       local host_pid="${info##*|}"
       if [ -n "$cid" ]; then
-        printf '%s' "$cid" > "$STATE_DIR/agent-container-id"
+        printf '%s' "$cid" > "$STATE_DIR/${SESSION_ID}.agent-container-id"
         if [ -n "$host_pid" ] && [ "$host_pid" -gt 0 ] 2>/dev/null; then
-          printf '%s' "$host_pid" > "$STATE_DIR/agent-host-pid"
+          printf '%s' "$host_pid" > "$STATE_DIR/${SESSION_ID}.agent-host-pid"
         fi
         return 0
       fi

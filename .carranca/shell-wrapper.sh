@@ -10,6 +10,8 @@
 # 6. Exits immediately if the FIFO breaks (fail closed)
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 FIFO_PATH="/fifo/events"
 SESSION_ID="${SESSION_ID:-unknown}"
 AGENT_COMMAND="${AGENT_COMMAND:-bash}"
@@ -26,10 +28,13 @@ ms_now() {
 
 fail_closed() {
   local message="$1"
+  trap '' SIGTERM SIGINT
   echo "[carranca] $message — exiting (fail closed)" >&2
   kill 0 2>/dev/null
   exit 1
 }
+
+trap 'fail_closed "Received termination signal"' SIGTERM SIGINT
 
 fifo_is_healthy() {
   [ -p "$FIFO_PATH" ] && [ -w "$FIFO_PATH" ]
@@ -40,16 +45,19 @@ write_event() {
     fail_closed "FIFO is unavailable"
   fi
 
-  printf '%s\n' "$1" > "$FIFO_PATH" 2>/dev/null
-  local rc=$?
+  local rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${FIFO_WRITE_TIMEOUT:-5}" bash -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$FIFO_PATH" 2>/dev/null || rc=$?
+  else
+    printf '%s\n' "$1" > "$FIFO_PATH" 2>/dev/null || rc=$?
+  fi
   if [ "$rc" -ne 0 ]; then
-    fail_closed "FIFO write failed"
+    fail_closed "FIFO write failed or timed out"
   fi
 }
 
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g' | tr -d '\n'
-}
+# shellcheck source=lib/json.sh
+source "$SCRIPT_DIR/lib/json.sh"
 
 # --- Wait for FIFO ---
 
@@ -68,7 +76,7 @@ done
 _heartbeat_loop() {
   while true; do
     sleep 30
-    printf '{"type":"heartbeat","source":"shell-wrapper","ts":"%s","session_id":"%s"}\n' "$(timestamp)" "$SESSION_ID" > "$FIFO_PATH" 2>/dev/null || exit 1
+    write_event "{\"type\":\"heartbeat\",\"source\":\"shell-wrapper\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\"}"
   done
 }
 
@@ -89,6 +97,12 @@ WATCHDOG_PID=$!
 
 write_event "{\"type\":\"session_event\",\"source\":\"shell-wrapper\",\"event\":\"agent_start\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\"}"
 
+# --- Policy hooks setup (4.3) ---
+
+if [ "${POLICY_HOOKS:-}" = "true" ] && [ -d "/carranca-hooks" ]; then
+  git config --global core.hooksPath /carranca-hooks 2>/dev/null || true
+fi
+
 # --- Execute agent command ---
 # We log the overall agent command as a shell_command event.
 # The agent may run sub-commands internally — those are captured by
@@ -96,13 +110,18 @@ write_event "{\"type\":\"session_event\",\"source\":\"shell-wrapper\",\"event\":
 # events in MVP (that requires execve tracing, Phase 3).
 
 START_MS="$(ms_now)"
+START_TS="$(timestamp)"
+# AGENT_COMMAND is operator-authored (from .carranca.yml), not agent-controlled.
+# eval is required to support shell syntax (pipes, &&, env vars, subshells).
+# .carranca.yml is trusted operator input, hidden from the agent at runtime.
 eval "$AGENT_COMMAND"
 AGENT_EXIT=$?
 END_MS="$(ms_now)"
 DURATION=$((END_MS - START_MS))
 
 ESCAPED_CMD="$(json_escape "$AGENT_COMMAND")"
-write_event "{\"type\":\"shell_command\",\"source\":\"shell-wrapper\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"command\":\"$ESCAPED_CMD\",\"exit_code\":$AGENT_EXIT,\"duration_ms\":$DURATION,\"cwd\":\"$(pwd)\"}"
+ESCAPED_CWD="$(json_escape "$(pwd)")"
+write_event "{\"type\":\"shell_command\",\"source\":\"shell-wrapper\",\"ts\":\"$(timestamp)\",\"start_ts\":\"$START_TS\",\"session_id\":\"$SESSION_ID\",\"command\":\"$ESCAPED_CMD\",\"exit_code\":$AGENT_EXIT,\"duration_ms\":$DURATION,\"cwd\":\"$ESCAPED_CWD\"}"
 
 # --- Session stop event ---
 

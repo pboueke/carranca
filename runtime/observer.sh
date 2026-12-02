@@ -76,19 +76,22 @@ _wait_for_fifo() {
 }
 
 # --- Find agent's host PID ---
-# The agent container ID is written to /state/agent-container-id by run.sh.
+# The agent container ID is written to /state/${SESSION_ID}.agent-container-id by run.sh.
 # We search /proc for a process whose cgroup contains this container ID.
 _find_agent_host_pid() {
-  local id_file="/state/agent-container-id"
+  local scoped_id_file="/state/${SESSION_ID}.agent-container-id"
+  local legacy_id_file="/state/agent-container-id"
   local container_id=""
   local attempts=0
 
   # Wait up to 30s for the container ID file
   while [ "$attempts" -lt 30 ]; do
-    if [ -f "$id_file" ]; then
-      container_id="$(cat "$id_file" 2>/dev/null)"
-      [ -n "$container_id" ] && break
+    if [ -f "$scoped_id_file" ]; then
+      container_id="$(cat "$scoped_id_file" 2>/dev/null)"
+    elif [ -f "$legacy_id_file" ]; then
+      container_id="$(cat "$legacy_id_file" 2>/dev/null)"
     fi
+    [ -n "$container_id" ] && break
     sleep 1
     attempts=$((attempts + 1))
   done
@@ -121,17 +124,20 @@ _find_agent_host_pid() {
   # Fallback: read host PID written by the lifecycle script.
   # This covers rootless Podman on cgroup v2 where /proc/*/cgroup
   # does not contain the container ID.
-  local pid_file="/state/agent-host-pid"
+  local scoped_pid_file="/state/${SESSION_ID}.agent-host-pid"
+  local legacy_pid_file="/state/agent-host-pid"
   local fallback_pid=""
   local fb_attempts=0
   while [ "$fb_attempts" -lt 10 ]; do
-    if [ -f "$pid_file" ]; then
-      fallback_pid="$(cat "$pid_file" 2>/dev/null)"
-      if [ -n "$fallback_pid" ] && [ "$fallback_pid" -gt 0 ] 2>/dev/null && [ -d "/proc/$fallback_pid" ]; then
-        echo "observer: using host PID fallback: $fallback_pid" >&2
-        printf '%s' "$fallback_pid"
-        return 0
-      fi
+    if [ -f "$scoped_pid_file" ]; then
+      fallback_pid="$(cat "$scoped_pid_file" 2>/dev/null)"
+    elif [ -f "$legacy_pid_file" ]; then
+      fallback_pid="$(cat "$legacy_pid_file" 2>/dev/null)"
+    fi
+    if [ -n "$fallback_pid" ] && [ "$fallback_pid" -gt 0 ] 2>/dev/null && [ -d "/proc/$fallback_pid" ]; then
+      echo "observer: using host PID fallback: $fallback_pid" >&2
+      printf '%s' "$fallback_pid"
+      return 0
     fi
     sleep 1
     fb_attempts=$((fb_attempts + 1))

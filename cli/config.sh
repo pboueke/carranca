@@ -61,7 +61,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-[ -f ".carranca.yml" ] || carranca_die "No .carranca.yml found. Run 'carranca init' first."
+[ -f "$CARRANCA_CONFIG_FILE" ] || carranca_die "No $CARRANCA_CONFIG_FILE found. Run 'carranca init' first."
 [ -f ".carranca/Containerfile" ] || carranca_die "No .carranca/Containerfile found. Run 'carranca init' first."
 carranca_config_validate
 carranca_runtime_require
@@ -76,7 +76,7 @@ AUDIT_LOG="$STATE_BASE/config/$REPO_ID/history.jsonl"
 CONFIG_IMAGE="carranca-config-${SESSION_ID}"
 PROMPT_FILE="$CONFIG_STATE_DIR/prompt.txt"
 AGENT_NAME="$(carranca_config_resolve_agent_name "$SELECTED_AGENT")" || \
-  carranca_die "Configured agent not found in .carranca.yml: ${SELECTED_AGENT:-<default>}"
+  carranca_die "Configured agent not found in $CARRANCA_CONFIG_FILE: ${SELECTED_AGENT:-<default>}"
 AGENT_COMMAND="$(carranca_config_agent_field "$AGENT_NAME" command)"
 AGENT_ADAPTER="$(carranca_config_agent_field "$AGENT_NAME" adapter)"
 AGENT_DRIVER="$(carranca_config_agent_driver_for "$AGENT_NAME")"
@@ -90,7 +90,7 @@ _agent_id_raw="$(carranca_runtime_agent_identity_flags "$HOST_UID" "$HOST_GID")"
 if [ -n "$_agent_id_raw" ]; then
   read -ra AGENT_IDENTITY_FLAGS_ARR <<< "$_agent_id_raw"
 fi
-NETWORK="$(carranca_config_get_with_global runtime.network)"
+NETWORK_MODE="$(carranca_config_network_mode)"
 CACHE_ENABLED="$(carranca_config_get_with_global volumes.cache)"
 CACHE_DIR="$STATE_BASE/cache/$REPO_ID"
 USER_SKILLS_DIR="$CONFIG_STATE_DIR/user-skills"
@@ -109,7 +109,6 @@ carranca_log info "Runtime: $CONTAINER_RUNTIME"
 carranca_log info "Config agent: $AGENT_NAME"
 carranca_log info "Config agent driver: ${AGENT_ADAPTER:-default} -> $AGENT_DRIVER"
 
-[ -z "$NETWORK" ] && NETWORK="true"
 [ -z "$CACHE_ENABLED" ] && CACHE_ENABLED="true"
 
 CACHE_FLAGS_ARR=()
@@ -175,9 +174,15 @@ if [ "$(uname -s)" = "Linux" ]; then
 fi
 
 NETWORK_FLAGS_ARR=()
-if [ "$NETWORK" = "false" ]; then
-  NETWORK_FLAGS_ARR=(--network=none)
-fi
+case "$NETWORK_MODE" in
+  none)
+    NETWORK_FLAGS_ARR=(--network=none)
+    ;;
+  filtered)
+    carranca_log warn "Network policy: filtered mode not supported in carranca config — using --network=none"
+    NETWORK_FLAGS_ARR=(--network=none)
+    ;;
+esac
 
 # --- Environment variables for config agent ---
 
@@ -273,7 +278,7 @@ awk '
   allowed && section == "runtime" && /^  [a-zA-Z]/ && !/^[ \t]+network/ { in_network_block = 0 }
 
   allowed { print }
-' "$WORKSPACE/.carranca.yml" > "$REDACTED_CONFIG"
+' "$CARRANCA_CONFIG_FILE" > "$REDACTED_CONFIG"
 
 carranca_log info "Building agent image..."
 carranca_runtime_build -q -t "$CONFIG_IMAGE" -f ".carranca/Containerfile" ".carranca" >/dev/null
@@ -311,13 +316,19 @@ carranca_runtime_run "${TTY_FLAGS_ARR[@]}" --rm \
 [ -f "$PROPOSAL_DIR/rationale.txt" ] || carranca_die "Configurator did not produce a rationale"
 [ -f "$PROPOSAL_DIR/detected-stack.txt" ] || carranca_die "Configurator did not produce a detected stack summary"
 
-carranca_config_validate "$PROPOSAL_DIR/.carranca.yml" >/dev/null
+MERGED_CONFIG="$CONFIG_STATE_DIR/merged-carranca.yml"
+carranca_config_merge_proposal "$CARRANCA_CONFIG_FILE" "$PROPOSAL_DIR/.carranca.yml" "$MERGED_CONFIG" || \
+  carranca_die "Failed to merge proposed config with $CARRANCA_CONFIG_FILE"
+
+carranca_config_validate "$MERGED_CONFIG" >/dev/null
+grep -q 'COPY lib/json.sh /usr/local/bin/lib/json.sh' "$PROPOSAL_DIR/Containerfile" || \
+  carranca_die "Proposed Containerfile is invalid: missing lib/json.sh copy step"
 grep -q 'COPY shell-wrapper.sh /usr/local/bin/shell-wrapper.sh' "$PROPOSAL_DIR/Containerfile" || \
   carranca_die "Proposed Containerfile is invalid: missing shell-wrapper copy step"
 grep -q 'ENTRYPOINT \["/usr/local/bin/shell-wrapper.sh"\]' "$PROPOSAL_DIR/Containerfile" || \
   carranca_die "Proposed Containerfile is invalid: missing shell-wrapper entrypoint"
 
-CONFIG_DIFF="$(diff -u .carranca.yml "$PROPOSAL_DIR/.carranca.yml" || true)"
+CONFIG_DIFF="$(diff -u "$CARRANCA_CONFIG_FILE" "$MERGED_CONFIG" || true)"
 CONTAINER_DIFF="$(diff -u .carranca/Containerfile "$PROPOSAL_DIR/Containerfile" || true)"
 
 echo ""
@@ -364,7 +375,7 @@ else
   esac
 fi
 
-cp "$PROPOSAL_DIR/.carranca.yml" ".carranca.yml"
+cp "$MERGED_CONFIG" "$CARRANCA_CONFIG_FILE"
 cp "$PROPOSAL_DIR/Containerfile" ".carranca/Containerfile"
 
 carranca_log ok "Applied configurator proposal."

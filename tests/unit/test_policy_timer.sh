@@ -57,6 +57,9 @@ EOF
 val="$(carranca_config_get policy.max_duration "$CONFIG_ZERO")"
 assert_eq "max_duration: 0 reads correctly" "0" "$val"
 
+rc=0; (carranca_config_validate_values "$CONFIG_ZERO" 2>/dev/null) || rc=$?
+assert_eq "max_duration: 0 passes config validation" "0" "$rc"
+
 # --- Timer guard logic ---
 
 echo ""
