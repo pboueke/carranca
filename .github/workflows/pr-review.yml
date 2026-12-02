@@ -8,6 +8,8 @@ jobs:
   review:
     name: Carranca AI Review
     runs-on: ubuntu-latest
+    # The 30-minute review session plus image build and comment posting.
+    timeout-minutes: 40
     if: github.event.pull_request.user.login == 'pboueke'
     permissions:
       contents: read
@@ -33,21 +35,17 @@ jobs:
           PR_AUTHOR="${{ github.event.pull_request.user.login }}"
           PR_TITLE="${{ github.event.pull_request.title }}"
 
-          # Generate diff (truncate at ~100KB on a line boundary)
-          git diff "origin/${BASE_REF}...HEAD" > _review_diff_full.patch
-          DIFF_SIZE=$(wc -c < _review_diff_full.patch)
-          if [ "$DIFF_SIZE" -gt 102400 ]; then
-            head -c 102400 _review_diff_full.patch | head -n -1 > _review_diff.patch
-            TRUNCATED_NOTE="**WARNING: The diff was truncated from ${DIFF_SIZE} bytes to ~100KB. Your review is INCOMPLETE — flag this to the PR author.**"
-          else
-            cp _review_diff_full.patch _review_diff.patch
-            TRUNCATED_NOTE=""
-          fi
+          # Exclude generated HTML doc page from the diff so context stays focused on source.
+          REVIEW_PATHS=(. ':(exclude)doc/page/index.html')
+          git diff "origin/${BASE_REF}...HEAD" -- "${REVIEW_PATHS[@]}" > _review_diff.patch
+          DIFF_SIZE=$(wc -c < _review_diff.patch)
+          DIFF_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- "${REVIEW_PATHS[@]}" | wc -l)
+          echo "Review diff: ${DIFF_SIZE} bytes across ${DIFF_FILES} files"
 
           cat > _review_prompt.md <<PROMPT_EOF
           You are a senior code reviewer for carranca, a container-based security
           sandbox for AI coding agents. The project is primarily Bash shell scripts
-          with container orchestration (Docker/Podman).
+          with container orchestration (Docker/Podman) and a small C fanotify helper.
 
           Review the following pull request.
 
@@ -56,20 +54,18 @@ jobs:
           - Author: ${PR_AUTHOR}
 
           Focus your review on:
-          1. Security implications (command injection, container escapes, secret leaks, OWASP top 10)
+          1. Security implications (command injection, container escapes, secret leaks, crypto/HMAC misuse, OWASP top 10)
           2. Shell script correctness (quoting, word splitting, error handling, set -euo pipefail)
-          3. Container security (capability handling, mount points, network isolation)
+          3. Container security (capability handling, mount points, seccomp, network isolation, privilege drop)
           4. Config parsing edge cases (YAML parsing, missing fields, validation)
           5. Test coverage for new/changed functionality
-          6. Documentation accuracy
+          6. Documentation accuracy and trust-model honesty
 
-          ${TRUNCATED_NOTE}
-
-          Here is the diff:
-
-          \`\`\`diff
-          $(cat _review_diff.patch)
-          \`\`\`
+          The complete diff (${DIFF_SIZE} bytes, ${DIFF_FILES} files, excluding generated
+          doc/page/index.html) follows this prompt in the same message. Review every file
+          in it without re-reading it from disk. The repository at the PR head is checked
+          out in /workspace; open a file there only to confirm a specific finding. You have
+          no network access beyond the model API, so do not search the web.
 
           Produce your review as Markdown with these sections:
           - **Summary**: 1-3 sentence overview of what the PR does
@@ -87,29 +83,37 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
 
-          # Configure opencode with zai-coding-plan provider.
-          # Uses python3 json.dump for safe escaping of API key characters.
-          mkdir -p ~/.config/opencode
-          python3 -c "
-          import json, os
-          cfg = {
-            'provider': {'zai-coding-plan': {'options': {'apiKey': os.environ['OPENAI_API_KEY']}}},
-            'model': 'zai-coding-plan/glm-4.6'
-          }
-          json.dump(cfg, open(os.path.expanduser('~/.config/opencode/opencode.json'), 'w'))
-          "
+          export OPENCODE_API_KEY="${OPENCODE_API_KEY:-${OPENAI_API_KEY:-}}"
+          export PI_OFFLINE=1
 
-          opencode run 'Review this PR per the attached file' \
-            -f /workspace/_review_prompt.md > /workspace/_review_output.md
+          {
+            cat /workspace/_review_prompt.md
+            printf '\n```diff\n'
+            cat /workspace/_review_diff.patch
+            printf '```\n\nEnd of the diff. Write the review now, in the format given above.\n'
+          } > /workspace/_review_input.md
+
+          # The repository is public: keep the agent's trace (stderr) out of the CI log.
+          status=0
+          pi --provider opencode-go --model deepseek-v4.1-flash \
+            --no-session --no-extensions --no-skills --no-prompt-templates --no-themes \
+            --tools read,grep,find,ls \
+            -p 'Review this pull request per the instructions provided on stdin.' \
+            < /workspace/_review_input.md \
+            > /workspace/_review_output.md \
+            2> /workspace/_review_trace.log || status=$?
+          echo "reviewer: pi exited ${status}; review $(wc -c < /workspace/_review_output.md) bytes; trace $(wc -l < /workspace/_review_trace.log) lines (not printed)"
+          exit "$status"
           SCRIPT_EOF
           chmod +x _review.sh
 
       - name: Run carranca reviewer
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CARRANCA_CONTAINER_RUNTIME: docker
           CARRANCA_CONFIG_FILE: .carranca.ci.yml
-        run: carranca run --agent reviewer --timeout 600
+        run: carranca run --agent reviewer --timeout 1800
 
       - name: Post review comment
         if: always()

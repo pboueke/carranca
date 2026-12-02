@@ -8,7 +8,7 @@
 #   - All deep observability off (no tracing capabilities in CI)
 #   - Cache disabled (ephemeral CI environment)
 #   - Resource limits enforced
-#   - Default (denylist) seccomp profile
+#   - Default (runtime built-in allowlist) seccomp profile
 
 agents:
   - name: reviewer
@@ -22,8 +22,7 @@ runtime:
     allow:
       - "api.openai.com:443"
       - "api.anthropic.com:443"
-      - "z.ai:443"
-      - "api.z.ai:443"
+      - "opencode.ai:443"
   seccomp_profile: default
   read_only: true
   cap_drop_all: true
@@ -34,7 +33,7 @@ volumes:
 policy:
   docs_before_code: off
   tests_before_impl: off
-  max_duration: 600
+  max_duration: 1800
   resource_limits:
     memory: 2g
     cpus: "2.0"
@@ -48,6 +47,7 @@ watched_paths:
 environment:
   passthrough:
     - OPENAI_API_KEY
+    - OPENCODE_API_KEY
 
 observability:
   resource_interval: 10

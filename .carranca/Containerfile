@@ -50,6 +50,8 @@ RUN curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path && \
     mv /root/.opencode/bin/opencode /usr/local/bin/opencode && \
     chmod 0755 /usr/local/bin/opencode && \
     rm -rf /root/.opencode
+# Pi coding agent CLI (used by carranca CI reviewer)
+RUN npm install -g @earendil-works/pi-coding-agent
 # ──────────────────────────────────────────────
 
 # ──────────────────────────────────────────────

@@ -59,9 +59,10 @@ echo "--- lifecycle.sh unset optional arrays ---"
   unset NETWORK_POLICY_FLAGS_ARR NETWORK_POLICY_ENV_ARR NETWORK_POLICY_ENTRYPOINT_ARR
   unset AGENT_ENV_FLAGS_ARR EXTRA_FLAGS_ARR
 
-  _captured_calls=()
+  _captured_file="$TMPDIR/lifecycle-calls.log"
+  : > "$_captured_file"
   carranca_runtime_run() {
-    _captured_calls+=("$*")
+    printf '%s\n' "$*" >> "$_captured_file"
     return 0
   }
 
@@ -86,7 +87,7 @@ echo "--- lifecycle.sh unset optional arrays ---"
 
   carranca_lifecycle_start_logger
   carranca_lifecycle_run_agent
-  [ "${#_captured_calls[@]}" -eq 2 ]
+  [ "$(wc -l < "$_captured_file" | tr -d '[:space:]')" -eq 2 ]
 )
 rc=$?
 assert_eq "lifecycle functions succeed with unset optional arrays under set -u" "0" "$rc"
