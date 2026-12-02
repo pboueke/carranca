@@ -555,7 +555,7 @@ _cleanup() {
   fi
   SESSION_CLEANED_UP=1
   carranca_log info "Stopping session..."
-  carranca_session_stop "$SESSION_ID"
+  carranca_session_stop "$SESSION_ID" "$STATE_DIR"
 }
 trap _cleanup SIGINT SIGTERM EXIT
 

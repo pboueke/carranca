@@ -87,6 +87,30 @@ EOF
 output="$(carranca_session_render_timeline "$TMPDIR/delete.jsonl")"
 assert_contains "file delete shows F- glyph" "F-  /workspace/old.txt DELETE" "$output"
 
+# --- Test: ISDIR and MOVED_TO / MOVED_FROM events ---
+
+echo ""
+echo "--- ISDIR and MOVED_* file events ---"
+
+cat > "$TMPDIR/moved.jsonl" <<'EOF'
+{"type":"file_event","source":"inotifywait","event":"CREATE,ISDIR","ts":"2026-03-22T09:00:01Z","path":"/workspace/newdir","session_id":"mov00001","seq":1}
+{"type":"file_event","source":"inotifywait","event":"MOVED_TO","ts":"2026-03-22T09:00:02Z","path":"/workspace/renamed.txt","session_id":"mov00001","seq":2}
+{"type":"file_event","source":"inotifywait","event":"MOVED_TO,ISDIR","ts":"2026-03-22T09:00:03Z","path":"/workspace/moveddir","session_id":"mov00001","seq":3}
+{"type":"file_event","source":"inotifywait","event":"MODIFY,ISDIR","ts":"2026-03-22T09:00:04Z","path":"/workspace/newdir","session_id":"mov00001","seq":4}
+{"type":"file_event","source":"inotifywait","event":"DELETE,ISDIR","ts":"2026-03-22T09:00:05Z","path":"/workspace/olddir","session_id":"mov00001","seq":5}
+{"type":"file_event","source":"inotifywait","event":"MOVED_FROM","ts":"2026-03-22T09:00:06Z","path":"/workspace/oldname.txt","session_id":"mov00001","seq":6}
+{"type":"file_event","source":"inotifywait","event":"MOVED_FROM,ISDIR","ts":"2026-03-22T09:00:07Z","path":"/workspace/oldmoveddir","session_id":"mov00001","seq":7}
+EOF
+
+output="$(carranca_session_render_timeline "$TMPDIR/moved.jsonl")"
+assert_contains "CREATE,ISDIR shows F+ glyph" "F+  /workspace/newdir CREATE,ISDIR" "$output"
+assert_contains "MOVED_TO shows F+ glyph" "F+  /workspace/renamed.txt MOVED_TO" "$output"
+assert_contains "MOVED_TO,ISDIR shows F+ glyph" "F+  /workspace/moveddir MOVED_TO,ISDIR" "$output"
+assert_contains "MODIFY,ISDIR shows F~ glyph" "F~  /workspace/newdir MODIFY,ISDIR" "$output"
+assert_contains "DELETE,ISDIR shows F- glyph" "F-  /workspace/olddir DELETE,ISDIR" "$output"
+assert_contains "MOVED_FROM shows F- glyph" "F-  /workspace/oldname.txt MOVED_FROM" "$output"
+assert_contains "MOVED_FROM,ISDIR shows F- glyph" "F-  /workspace/oldmoveddir MOVED_FROM,ISDIR" "$output"
+
 # --- Test: future event types render gracefully ---
 
 echo ""

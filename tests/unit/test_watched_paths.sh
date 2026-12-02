@@ -2,46 +2,14 @@
 # Unit tests for watched_paths matching logic
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$TEST_DIR/../lib/assert.sh"
 
 suite_header "test_watched_paths.sh"
 
-# Source only the path_is_watched function from logger.sh
-# We extract it to avoid running the logger's main body
-source /dev/stdin <<'FUNC'
-path_is_watched() {
-  local filepath="$1"
-  local pattern
-  local IFS=':'
-
-  [ -z "${WATCHED_PATHS:-}" ] && return 1
-
-  for pattern in $WATCHED_PATHS; do
-    [ -z "$pattern" ] && continue
-    case "$pattern" in
-      */)
-        case "$filepath" in
-          /workspace/"$pattern"*) return 0 ;;
-        esac
-        ;;
-      \*.*)
-        local suffix="${pattern#\*}"
-        case "$filepath" in
-          *"$suffix") return 0 ;;
-        esac
-        ;;
-      *)
-        local basename="${filepath##*/}"
-        if [ "$basename" = "$pattern" ] || [[ "$filepath" == */"$pattern" ]]; then
-          return 0
-        fi
-        ;;
-    esac
-  done
-  return 1
-}
-FUNC
+# Extract path_is_watched directly from logger.sh
+eval "$(sed -n '/^path_is_watched()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
 
 # Test: exact basename match
 WATCHED_PATHS=".env"
@@ -106,6 +74,18 @@ if path_is_watched "/workspace/.env"; then
 else
   assert_eq "unset watched_paths never matches" "0" "0"
 fi
+
+# Test: *.key does NOT glob-expand against a .key file in CWD
+GLOB_TMP="$(mktemp -d)"
+touch "$GLOB_TMP/unrelated.key"
+WATCHED_PATHS=".env:secrets/:*.key"
+glob_rc=1
+(
+  cd "$GLOB_TMP"
+  path_is_watched "/workspace/certs/server.key"
+) && glob_rc=0 || glob_rc=$?
+assert_eq "*.key does not glob-expand against .key file in CWD" "0" "$glob_rc"
+rm -rf "$GLOB_TMP"
 
 echo ""
 print_results

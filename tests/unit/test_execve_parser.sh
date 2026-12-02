@@ -84,6 +84,26 @@ _strace_to_event ''
 OUTPUT="$(cat "$LOG_FILE" 2>/dev/null || true)"
 assert_eq "no output for non-execve lines" "" "$OUTPUT"
 
+# --- Test: execveat parsing ---
+
+echo ""
+echo "--- Test: parse execveat ---"
+> "$LOG_FILE"
+_strace_to_event 'execveat(AT_FDCWD, "/usr/bin/id", ["id"], 0x7ffd1234 /* 12 vars */, 0) = 0'
+OUTPUT="$(cat "$LOG_FILE")"
+assert_contains "execveat emits execve_event" '"type":"execve_event"' "$OUTPUT"
+assert_contains "execveat extracts binary /usr/bin/id" '"binary":"/usr/bin/id"' "$OUTPUT"
+assert_contains "execveat extracts argv" '[\"id\"]' "$OUTPUT"
+
+# --- Test: argv with ] inside quoted string ---
+
+echo ""
+echo "--- Test: parse argv containing ] ---"
+> "$LOG_FILE"
+_strace_to_event '[pid 88] execve("/usr/bin/grep", ["grep", "[a-z]", "file"], 0x7ffe1234 /* 20 vars */) = 0'
+OUTPUT="$(cat "$LOG_FILE")"
+assert_contains "argv with ] is not truncated" '[\"grep\", \"[a-z]\", \"file\"]' "$OUTPUT"
+
 # --- Cleanup ---
 
 rm -rf "$TMPDIR"

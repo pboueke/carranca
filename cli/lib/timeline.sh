@@ -86,9 +86,9 @@ carranca_session_render_timeline() {
         event="$(carranca_json_get_string "$line" "event")"
         path="$(carranca_json_get_string "$line" "path")"
         case "$event" in
-          CREATE) glyph="F+" ;;
-          MODIFY) glyph="F~" ;;
-          DELETE) glyph="F-" ;;
+          CREATE|CREATE,*|MOVED_TO|MOVED_TO,*) glyph="F+" ;;
+          MODIFY|MODIFY,*) glyph="F~" ;;
+          DELETE|DELETE,*|MOVED_FROM|MOVED_FROM,*) glyph="F-" ;;
           *)      glyph="F?" ;;
         esac
         detail="$path $event"

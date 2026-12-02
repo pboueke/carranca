@@ -31,6 +31,7 @@ HMAC_KEY=""
 PREV_HMAC_FILE="/tmp/carranca-prev-hmac"
 CHECKSUM_FILE="/state/${SESSION_ID}.checksums"
 PREV_CHECKSUM_FILE="/tmp/carranca-prev-checksum"
+TRACER_PID_FILE="/tmp/carranca-tracer.pid"
 CARRANCA_TMPDIR="${CARRANCA_TMPDIR:-/state}"
 
 RESOURCE_INTERVAL="${RESOURCE_INTERVAL:-10}"
@@ -124,11 +125,13 @@ write_log() {
 path_is_watched() {
   local filepath="$1"
   local pattern
-  local IFS=':'
+  local -a patterns=()
 
   [ -z "${WATCHED_PATHS:-}" ] && return 1
 
-  for pattern in $WATCHED_PATHS; do
+  IFS=':' read -ra patterns <<< "$WATCHED_PATHS"
+
+  for pattern in "${patterns[@]}"; do
     [ -z "$pattern" ] && continue
     case "$pattern" in
       */)
@@ -412,7 +415,7 @@ _start_inotifywait() {
   # Output TSV (ts\tevent\tpath) to avoid injecting raw paths into JSON.
   # Post-process each line: parse fields, json_escape the path, then
   # reconstruct proper JSON.
-  inotifywait -m -r -e create,modify,delete \
+  inotifywait -m -r -e create,modify,delete,moved_to,moved_from \
     --format $'%e\t%w%f' \
     /workspace 2>/dev/null | while IFS=$'\t' read -r evt_type evt_path; do
       local escaped_path evt_ts
@@ -450,28 +453,35 @@ SECRETMON_PID=""
 _start_secret_monitor() {
   [ "${SECRET_MONITORING:-}" = "true" ] || return 0
 
-  if [ ! -x /usr/local/bin/fanotify-watcher ]; then
+  local fan_bin="${FANOTIFY_WATCHER_BIN:-/usr/local/bin/fanotify-watcher}"
+  if [ ! -x "$fan_bin" ]; then
     DEG_EVENT="{\"type\":\"session_event\",\"source\":\"carranca\",\"event\":\"degraded\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"fanotify_binary_unavailable\"}"
     write_log "$DEG_EVENT"
     return 0
   fi
 
-  /usr/local/bin/fanotify-watcher /workspace 2>/dev/null | while IFS= read -r line; do
-    local path pid
-    path="$(printf '%s' "$line" | grep -o '"path":"[^"]*"' | head -1 | cut -d'"' -f4)"
+  local fan_rc=0
+  if "$fan_bin" /workspace 2>/dev/null | while IFS= read -r line; do
+    local path pid raw_path
+    path="$(printf '%s' "$line" | sed -n -E 's/.*"path":"(([^"\\]|\\.)*)".*/\1/p')"
     pid="$(printf '%s' "$line" | grep -o '"pid":[0-9]*' | head -1 | cut -d: -f2)"
     [ -z "$path" ] && continue
-    if path_is_watched "$path"; then
-      local escaped_path
-      escaped_path="$(json_escape "$path")"
-      local event="{\"type\":\"file_access_event\",\"source\":\"fanotify\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"path\":\"$escaped_path\",\"pid\":${pid:-0},\"watched\":true}"
+    raw_path="$(printf '%s' "$path" | sed 's/\\"/"/g; s/\\\\/\\/g')"
+    if path_is_watched "$raw_path"; then
+      local event="{\"type\":\"file_access_event\",\"source\":\"fanotify\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"path\":\"$path\",\"pid\":${pid:-0},\"watched\":true}"
       write_log "$event"
     fi
-  done
+  done; then
+    fan_rc="${PIPESTATUS[0]}"
+  else
+    fan_rc="${PIPESTATUS[0]}"
+  fi
 
-  # If we reach here, fanotify-watcher exited (likely EPERM)
-  DEG_EVENT="{\"type\":\"session_event\",\"source\":\"carranca\",\"event\":\"degraded\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"sys_admin_unavailable\"}"
-  write_log "$DEG_EVENT"
+  # Only report sys_admin_unavailable if fanotify-watcher exited with a non-SIGTERM error
+  if [ "$fan_rc" -ne 0 ] && [ "$fan_rc" -ne 143 ]; then
+    DEG_EVENT="{\"type\":\"session_event\",\"source\":\"carranca\",\"event\":\"degraded\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"sys_admin_unavailable\"}"
+    write_log "$DEG_EVENT"
+  fi
 }
 
 _start_secret_monitor &
@@ -633,6 +643,19 @@ _strace_to_event() {
 
 TRACER_PID=""
 
+# Check whether pid is equal to or descends from ancestor via /proc/<pid>/status PPid.
+_is_descendant_of() {
+  local pid="$1" ancestor="$2"
+  local cur="$pid" depth=0
+  while [ -n "$cur" ] && [ "$cur" -gt 0 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+    [ "$cur" = "$ancestor" ] && return 0
+    [ "$cur" -le 1 ] && break
+    cur="$(awk '/^PPid:/{print $2}' "/proc/$cur/status" 2>/dev/null || true)"
+    depth=$((depth + 1))
+  done
+  return 1
+}
+
 _start_execve_tracer() {
   # Check if tracing is enabled
   if [ "${EXECVE_TRACING:-}" != "true" ]; then
@@ -654,10 +677,8 @@ _start_execve_tracer() {
     for pid_dir in /proc/[0-9]*; do
       local p="${pid_dir##*/}"
       [ "$p" = "$my_pid" ] && continue
-      # Skip our children (watcher, subshells)
-      local ppid
-      ppid="$(awk '/^PPid:/{print $2}' "$pid_dir/status" 2>/dev/null || true)"
-      [ "$ppid" = "$my_pid" ] && continue
+      # Skip our entire descendant tree (watcher, sampler, subshells, awk, etc.)
+      _is_descendant_of "$p" "$my_pid" && continue
       # Skip kernel threads (pid 1 is fine — it could be the agent's init)
       [ "$p" = "1" ] && { agent_pid="$p"; break; }
       agent_pid="$p"
@@ -674,10 +695,16 @@ _start_execve_tracer() {
     return
   fi
 
-  strace -f -e trace=execve -e signal=none -qq -p "$agent_pid" 2>&1 | while IFS= read -r line; do
+  local strace_fifo
+  strace_fifo="$(mktemp -u "$CARRANCA_TMPDIR"/carranca-strace.XXXXXX)"
+  mkfifo "$strace_fifo"
+  strace -f -s 256 -e trace=execve,execveat -e signal=none -qq -p "$agent_pid" >"$strace_fifo" 2>&1 &
+  local strace_pid=$!
+  printf '%s\n' "$strace_pid" > "$TRACER_PID_FILE"
+  while IFS= read -r line; do
     _strace_to_event "$line"
-  done &
-  TRACER_PID=$!
+  done < "$strace_fifo"
+  rm -f "$strace_fifo"
 }
 
 # Skip internal tracers when independent observer is active (Phase 5.1)
@@ -849,70 +876,187 @@ _cross_reference_events() {
   [ "${INDEPENDENT_OBSERVER:-}" = "true" ] || return 0
   [ -f "$LOG_FILE" ] || return 0
 
-  # Collect shell_command timestamps (epoch) into a temp file for 1:1 consumption
-  local cmd_file exec_file
-  cmd_file="$(mktemp "$CARRANCA_TMPDIR"/carranca-xref-cmd.XXXXXX)"
-  exec_file="$(mktemp "$CARRANCA_TMPDIR"/carranca-xref-exec.XXXXXX)"
+  local kind val
+  while IFS=$'\t' read -r kind val; do
+    [ -z "$kind" ] && continue
+    case "$kind" in
+      CMD)
+        write_log "{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"shell_command_without_execve\",\"detail\":\"command at epoch $val has no matching execve (best-effort heuristic)\"}"
+        ;;
+      CMD_SUPPRESSED)
+        write_log "{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"shell_command_without_execve\",\"detail\":\"$val additional commands without matching execve suppressed\"}"
+        ;;
+      EXEC)
+        write_log "{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"unmatched_execve_activity\",\"detail\":\"execve at epoch $val occurred outside all shell_command windows\"}"
+        ;;
+      EXEC_SUPPRESSED)
+        write_log "{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"unmatched_execve_activity\",\"detail\":\"$val additional unmatched execve events suppressed\"}"
+        ;;
+    esac
+  done < <(awk '
+    function extract_str(line, key,   pat, idx, rest, out, c, i) {
+      pat = "\"" key "\":\""
+      idx = index(line, pat)
+      if (idx == 0) return ""
+      rest = substr(line, idx + length(pat))
+      out = ""
+      for (i = 1; i <= length(rest); i++) {
+        c = substr(rest, i, 1)
+        if (c == "\\") {
+          out = out c substr(rest, i + 1, 1)
+          i++
+        } else if (c == "\"") {
+          return out
+        } else {
+          out = out c
+        }
+      }
+      return ""
+    }
 
-  while IFS= read -r line; do
-    local ts
-    ts="$(printf '%s' "$line" | grep -o '"ts":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
-    [ -n "$ts" ] && _ts_to_epoch "$ts" >> "$cmd_file"
-  done < <(grep '"type":"shell_command"' "$LOG_FILE" 2>/dev/null || true)
+    function ts_to_epoch(ts,   a, dt, tm, y, m, d, era, yoe, doy, doe, days) {
+      sub(/Z$/, "", ts)
+      sub(/\.[0-9]+$/, "", ts)
+      if (split(ts, a, "T") != 2) return -1
+      if (split(a[1], dt, "-") != 3) return -1
+      if (split(a[2], tm, ":") != 3) return -1
+      y = dt[1] + 0; m = dt[2] + 0; d = dt[3] + 0
+      y -= (m <= 2) ? 1 : 0
+      era = int((y >= 0 ? y : y - 399) / 400)
+      yoe = y - era * 400
+      doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+      doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+      days = era * 146097 + doe - 719468
+      return days * 86400 + (tm[1] + 0) * 3600 + (tm[2] + 0) * 60 + (tm[3] + 0)
+    }
 
-  while IFS= read -r line; do
-    local ts
-    ts="$(printf '%s' "$line" | grep -o '"ts":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
-    [ -n "$ts" ] && _ts_to_epoch "$ts" >> "$exec_file"
-  done < <(grep '"type":"execve_event"' "$LOG_FILE" 2>/dev/null || true)
+    function qsort_nums(arr, left, right,   i, j, pivot, tmp) {
+      if (left >= right) return
+      pivot = arr[int((left + right) / 2)]
+      i = left; j = right
+      while (i <= j) {
+        while (arr[i] < pivot) i++
+        while (arr[j] > pivot) j--
+        if (i <= j) {
+          tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp
+          i++; j--
+        }
+      }
+      if (left < j) qsort_nums(arr, left, j)
+      if (i < right) qsort_nums(arr, i, right)
+    }
 
-  # Sort both lists for greedy matching
-  sort -n "$cmd_file" -o "$cmd_file"
-  sort -n "$exec_file" -o "$exec_file"
+    function qsort_wins(ws, we, left, right,   i, j, ps, pe, ts, te) {
+      if (left >= right) return
+      ps = ws[int((left + right) / 2)]
+      pe = we[int((left + right) / 2)]
+      i = left; j = right
+      while (i <= j) {
+        while (ws[i] < ps || (ws[i] == ps && we[i] < pe)) i++
+        while (ws[j] > ps || (ws[j] == ps && we[j] > pe)) j--
+        if (i <= j) {
+          ts = ws[i]; ws[i] = ws[j]; ws[j] = ts
+          te = we[i]; we[i] = we[j]; we[j] = te
+          i++; j--
+        }
+      }
+      if (left < j) qsort_wins(ws, we, left, j)
+      if (i < right) qsort_wins(ws, we, i, right)
+    }
 
-  # Greedy 1:1 match: for each shell_command, consume the nearest execve_event
-  # within ±3s. Unmatched entries on either side are flagged.
-  local matched_exec_file
-  matched_exec_file="$(mktemp "$CARRANCA_TMPDIR"/carranca-xref-matched.XXXXXX)"
+    function lower_bound(arr, n, target,   lo, hi, mid) {
+      lo = 1; hi = n + 1
+      while (lo < hi) {
+        mid = int((lo + hi) / 2)
+        if (arr[mid] < target) lo = mid + 1
+        else hi = mid
+      }
+      return lo
+    }
 
-  while IFS= read -r cmd_t; do
-    [ -z "$cmd_t" ] && continue
-    local best_line="" best_diff=999999
-    local line_num=0
-    while IFS= read -r exec_t; do
-      line_num=$((line_num + 1))
-      [ -z "$exec_t" ] && continue
-      # Skip already-consumed exec times
-      if grep -q "^${line_num}$" "$matched_exec_file" 2>/dev/null; then
-        continue
-      fi
-      local diff=$((cmd_t - exec_t))
-      [ "$diff" -lt 0 ] && diff=$((-diff))
-      if [ "$diff" -le 3 ] && [ "$diff" -lt "$best_diff" ]; then
-        best_diff="$diff"
-        best_line="$line_num"
-      fi
-    done < "$exec_file"
-    if [ -n "$best_line" ]; then
-      echo "$best_line" >> "$matched_exec_file"
-    else
-      local event="{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"shell_command_without_execve\",\"detail\":\"command at epoch $cmd_t has no matching execve (best-effort heuristic)\"}"
-      write_log "$event"
-    fi
-  done < "$cmd_file"
+    index($0, "\"type\":\"shell_command\"") > 0 {
+      ts = extract_str($0, "ts")
+      end_e = ts_to_epoch(ts)
+      if (end_e < 0) next
+      start_ts = extract_str($0, "start_ts")
+      start_e = (start_ts != "" ? ts_to_epoch(start_ts) : end_e)
+      if (start_e < 0 || start_e > end_e) start_e = end_e
+      n_cmd++
+      cmd_s[n_cmd] = start_e - 3
+      cmd_e[n_cmd] = end_e + 3
+      cmd_ts[n_cmd] = end_e
+      w_s[n_cmd] = cmd_s[n_cmd]
+      w_e[n_cmd] = cmd_e[n_cmd]
+      next
+    }
 
-  # Check for unmatched execve_events
-  local line_num=0
-  while IFS= read -r exec_t; do
-    line_num=$((line_num + 1))
-    [ -z "$exec_t" ] && continue
-    if ! grep -q "^${line_num}$" "$matched_exec_file" 2>/dev/null; then
-      local event="{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"unmatched_execve_activity\",\"detail\":\"execve at epoch $exec_t has no matching shell_command (best-effort heuristic)\"}"
-      write_log "$event"
-    fi
-  done < "$exec_file"
+    index($0, "\"type\":\"execve_event\"") > 0 {
+      ts = extract_str($0, "ts")
+      et = ts_to_epoch(ts)
+      if (et < 0) next
+      n_exec++
+      all_exec[n_exec] = et
+      bin = extract_str($0, "binary")
+      np = split(bin, bp, "/")
+      bname = (np > 0 ? bp[np] : bin)
+      if (bname != "sleep" && bname != "date" && bname != "printf" && bname != "sed") {
+        n_ext++
+        ext_exec[n_ext] = et
+      }
+      next
+    }
 
-  rm -f "$cmd_file" "$exec_file" "$matched_exec_file"
+    END {
+      if (n_exec > 1) qsort_nums(all_exec, 1, n_exec)
+
+      miss_cmd = 0
+      for (i = 1; i <= n_cmd; i++) {
+        idx = lower_bound(all_exec, n_exec, cmd_s[i])
+        if (idx > n_exec || all_exec[idx] > cmd_e[i]) {
+          miss_cmd++
+          if (miss_cmd <= 5) {
+            printf "CMD\t%d\n", cmd_ts[i]
+          }
+        }
+      }
+      if (miss_cmd > 5) {
+        printf "CMD_SUPPRESSED\t%d\n", miss_cmd - 5
+      }
+
+      n_m = 0
+      if (n_cmd > 0) {
+        if (n_cmd > 1) qsort_wins(w_s, w_e, 1, n_cmd)
+        n_m = 1
+        m_s[1] = w_s[1]
+        m_e[1] = w_e[1]
+        for (i = 2; i <= n_cmd; i++) {
+          if (w_s[i] <= m_e[n_m]) {
+            if (w_e[i] > m_e[n_m]) m_e[n_m] = w_e[i]
+          } else {
+            n_m++
+            m_s[n_m] = w_s[i]
+            m_e[n_m] = w_e[i]
+          }
+        }
+      }
+
+      if (n_ext > 1) qsort_nums(ext_exec, 1, n_ext)
+      miss_exec = 0
+      k = 1
+      for (j = 1; j <= n_ext; j++) {
+        t = ext_exec[j]
+        while (k <= n_m && m_e[k] < t) k++
+        if (k <= n_m && m_s[k] <= t) continue
+        miss_exec++
+        if (miss_exec <= 5) {
+          printf "EXEC\t%d\n", t
+        }
+      }
+      if (miss_exec > 5) {
+        printf "EXEC_SUPPRESSED\t%d\n", miss_exec - 5
+      }
+    }
+  ' "$LOG_FILE" 2>/dev/null)
 }
 
 # --- SIGTERM handler ---
@@ -926,10 +1070,15 @@ _cleanup() {
   [ -n "$TIMER_PID" ] && kill "$TIMER_PID" 2>/dev/null
   [ -n "$NETMON_PID" ] && kill "$NETMON_PID" 2>/dev/null
   [ -n "$TRACER_PID" ] && kill "$TRACER_PID" 2>/dev/null
+  if [ -f "$TRACER_PID_FILE" ]; then
+    local tracer_pid
+    tracer_pid="$(cat "$TRACER_PID_FILE" 2>/dev/null || true)"
+    [ -n "$tracer_pid" ] && kill "$tracer_pid" 2>/dev/null || true
+  fi
   [ -n "$WATCHER_PID" ] && kill "$WATCHER_PID" 2>/dev/null
   [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null
   [ -n "$SECRETMON_PID" ] && kill "$SECRETMON_PID" 2>/dev/null
-  rm -f "$FIFO_PATH" "$SEQ_LOCK" "$SEQ_FILE" "$PREV_FIFO_TS_FILE"
+  rm -f "$FIFO_PATH" "$SEQ_LOCK" "$SEQ_FILE" "$PREV_FIFO_TS_FILE" "$TRACER_PID_FILE"
   exit 0
 }
 trap _cleanup SIGTERM SIGINT

@@ -72,67 +72,11 @@ echo "0" > "$SEQ_FILE"
 PREV_HMAC="0"
 
 NOW_TS="$(timestamp)"
-write_log "{\"type\":\"shell_command\",\"source\":\"shell-wrapper\",\"ts\":\"$NOW_TS\",\"session_id\":\"$SESSION_ID\",\"command\":\"ls\"}"
+write_log "{\"type\":\"shell_command\",\"source\":\"shell-wrapper\",\"ts\":\"$NOW_TS\",\"start_ts\":\"$NOW_TS\",\"session_id\":\"$SESSION_ID\",\"command\":\"ls\"}"
 write_log "{\"type\":\"execve_event\",\"source\":\"observer\",\"ts\":\"$NOW_TS\",\"session_id\":\"$SESSION_ID\",\"pid\":42,\"binary\":\"/usr/bin/ls\"}"
 
-# Inline cross-reference function for testing (greedy 1:1 matching)
-_cross_reference_events() {
-  [ -f "$LOG_FILE" ] || return 0
-
-  local cmd_file exec_file matched_exec_file
-  cmd_file="$(mktemp /tmp/test-xref-cmd.XXXXXX)"
-  exec_file="$(mktemp /tmp/test-xref-exec.XXXXXX)"
-  matched_exec_file="$(mktemp /tmp/test-xref-matched.XXXXXX)"
-
-  while IFS= read -r line; do
-    local ts
-    ts="$(printf '%s' "$line" | grep -o '"ts":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
-    [ -n "$ts" ] && _ts_to_epoch "$ts" >> "$cmd_file"
-  done < <(grep '"type":"shell_command"' "$LOG_FILE" 2>/dev/null || true)
-
-  while IFS= read -r line; do
-    local ts
-    ts="$(printf '%s' "$line" | grep -o '"ts":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
-    [ -n "$ts" ] && _ts_to_epoch "$ts" >> "$exec_file"
-  done < <(grep '"type":"execve_event"' "$LOG_FILE" 2>/dev/null || true)
-
-  sort -n "$cmd_file" -o "$cmd_file"
-  sort -n "$exec_file" -o "$exec_file"
-
-  while IFS= read -r cmd_t; do
-    [ -z "$cmd_t" ] && continue
-    local best_line="" best_diff=999999 line_num=0
-    while IFS= read -r exec_t; do
-      line_num=$((line_num + 1))
-      [ -z "$exec_t" ] && continue
-      grep -q "^${line_num}$" "$matched_exec_file" 2>/dev/null && continue
-      local diff=$((cmd_t - exec_t))
-      [ "$diff" -lt 0 ] && diff=$((-diff))
-      if [ "$diff" -le 3 ] && [ "$diff" -lt "$best_diff" ]; then
-        best_diff="$diff"
-        best_line="$line_num"
-      fi
-    done < "$exec_file"
-    if [ -n "$best_line" ]; then
-      echo "$best_line" >> "$matched_exec_file"
-    else
-      local event="{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"shell_command_without_execve\"}"
-      write_log "$event"
-    fi
-  done < "$cmd_file"
-
-  local line_num=0
-  while IFS= read -r exec_t; do
-    line_num=$((line_num + 1))
-    [ -z "$exec_t" ] && continue
-    if ! grep -q "^${line_num}$" "$matched_exec_file" 2>/dev/null; then
-      local event="{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"unmatched_execve_activity\"}"
-      write_log "$event"
-    fi
-  done < "$exec_file"
-
-  rm -f "$cmd_file" "$exec_file" "$matched_exec_file"
-}
+# Extract real _cross_reference_events from logger.sh
+eval "$(sed -n '/^_cross_reference_events()/,/^}/p' "$SCRIPT_DIR/runtime/logger.sh")"
 
 _cross_reference_events
 INTEGRITY_COUNT="$(grep -c 'integrity_event' "$LOG_FILE" 2>/dev/null)" || true
@@ -234,9 +178,31 @@ if [ -n "$fallback_pid" ] && [ "$fallback_pid" -gt 0 ] 2>/dev/null && [ -d "/pro
 fi
 assert_eq "host PID fallback rejects nonexistent PID" "0" "$fb_valid"
 
-# _start_observer_tracer: verify function exists
+# _start_observer_tracer: verify function exists and uses execve,execveat + -s 256
 rc=0; grep -q '_start_observer_tracer()' "$SCRIPT_DIR/runtime/observer.sh" || rc=$?
 assert_eq "_start_observer_tracer defined in observer.sh" "0" "$rc"
+
+OBSERVER_SRC="$(cat "$SCRIPT_DIR/runtime/observer.sh")"
+assert_contains "observer traces both execve and execveat" "trace=execve,execveat" "$OBSERVER_SRC"
+assert_contains "observer uses -s 256 string capture" "-s 256" "$OBSERVER_SRC"
+
+# _write_fifo: extract from observer.sh and test bounded write
+eval "$(sed -n '/^_write_fifo()/,/^}/p' "$SCRIPT_DIR/runtime/observer.sh")"
+OBS_FIFO="$TMPDIR/obs-fifo"
+mkfifo "$OBS_FIFO"
+cat "$OBS_FIFO" > "$TMPDIR/obs-out" &
+OBS_CAT_PID=$!
+FIFO_PATH="$OBS_FIFO" _write_fifo '{"type":"observer_test"}'
+sleep 0.1
+kill "$OBS_CAT_PID" 2>/dev/null || true
+wait "$OBS_CAT_PID" 2>/dev/null || true
+assert_eq "_write_fifo delivers message to healthy FIFO" '{"type":"observer_test"}' "$(cat "$TMPDIR/obs-out")"
+
+DEAD_OBS_FIFO="$TMPDIR/dead-obs-fifo"
+mkfifo "$DEAD_OBS_FIFO"
+wf_rc=0
+FIFO_PATH="$DEAD_OBS_FIFO" FIFO_WRITE_TIMEOUT=1 _write_fifo '{"type":"observer_test"}' || wf_rc=$?
+assert_eq "_write_fifo times out on readerless FIFO" "124" "$wf_rc"
 
 # _start_observer_network_monitor: verify function exists
 rc=0; grep -q '_start_observer_network_monitor()' "$SCRIPT_DIR/runtime/observer.sh" || rc=$?

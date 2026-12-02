@@ -4,6 +4,7 @@
  * Usage: fanotify-watcher /path1 [/path2 ...]
  * Requires CAP_SYS_ADMIN.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <sys/fanotify.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -14,11 +15,37 @@
 #include <errno.h>
 #include <limits.h>
 
-static volatile int running = 1;
+#ifndef FAN_MARK_FILESYSTEM
+#define FAN_MARK_FILESYSTEM 0x00000100
+#endif
+
+static volatile sig_atomic_t running = 1;
 
 static void handle_signal(int sig) {
   (void)sig;
   running = 0;
+}
+
+static int path_matches_watch(const char *path, const char *watch) {
+  size_t wlen = strlen(watch);
+  while (wlen > 1 && watch[wlen - 1] == '/') {
+    wlen--;
+  }
+  if (wlen == 0)
+    return 0;
+  if (wlen == 1 && watch[0] == '/')
+    return path[0] == '/';
+  if (strncmp(path, watch, wlen) != 0)
+    return 0;
+  return path[wlen] == '\0' || path[wlen] == '/';
+}
+
+static int path_is_watched_prefix(const char *path, int argc, char *argv[]) {
+  for (int i = 1; i < argc; i++) {
+    if (path_matches_watch(path, argv[i]))
+      return 1;
+  }
+  return 0;
 }
 
 /*
@@ -74,8 +101,15 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  signal(SIGTERM, handle_signal);
-  signal(SIGINT, handle_signal);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handle_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; /* Do not set SA_RESTART so read() returns EINTR on signal */
+  if (sigaction(SIGTERM, &sa, NULL) < 0 || sigaction(SIGINT, &sa, NULL) < 0) {
+    perror("fanotify-watcher: sigaction");
+    return 1;
+  }
 
   int fan_fd = fanotify_init(FAN_CLASS_NOTIF, O_RDONLY);
   if (fan_fd < 0) {
@@ -88,7 +122,7 @@ int main(int argc, char *argv[]) {
   }
 
   for (int i = 1; i < argc; i++) {
-    if (fanotify_mark(fan_fd, FAN_MARK_ADD | FAN_MARK_MOUNT,
+    if (fanotify_mark(fan_fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
                       FAN_ACCESS, AT_FDCWD, argv[i]) < 0) {
       fprintf(stderr, "fanotify-watcher: failed to mark %s: %s\n",
               argv[i], strerror(errno));
@@ -97,7 +131,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  char buf[4096];
+  char buf[4096] __attribute__((aligned(__alignof__(struct fanotify_event_metadata))));
   char path_buf[PATH_MAX];
   char escaped_path[PATH_MAX * 6]; /* worst case: every byte → \uXXXX */
 
@@ -115,6 +149,8 @@ int main(int argc, char *argv[]) {
     while (FAN_EVENT_OK(meta, len)) {
       if (meta->vers != FANOTIFY_METADATA_VERSION) {
         fprintf(stderr, "fanotify-watcher: version mismatch\n");
+        if (meta->fd >= 0)
+          close(meta->fd);
         break;
       }
 
@@ -130,6 +166,12 @@ int main(int argc, char *argv[]) {
         }
         path_buf[plen] = '\0';
 
+        if (!path_is_watched_prefix(path_buf, argc, argv)) {
+          close(meta->fd);
+          meta = FAN_EVENT_NEXT(meta, len);
+          continue;
+        }
+
         if (json_escape_string(path_buf, escaped_path,
                                sizeof(escaped_path)) < 0) {
           fprintf(stderr,
@@ -142,6 +184,8 @@ int main(int argc, char *argv[]) {
         printf("{\"path\":\"%s\",\"pid\":%d}\n",
                escaped_path, (int)meta->pid);
         fflush(stdout);
+        close(meta->fd);
+      } else if (meta->fd >= 0) {
         close(meta->fd);
       }
 

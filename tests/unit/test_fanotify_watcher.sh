@@ -151,36 +151,81 @@ _process_fanotify_line ''
 line_count=$(wc -l < "$LOG_FILE")
 assert_eq "empty line produces no event" "0" "$line_count"
 
-# --- Test: stub fanotify-watcher piped output ---
+# --- Test: stub fanotify-watcher via real _start_secret_monitor ---
 
 echo ""
-echo "--- stub fanotify-watcher piped integration ---"
+echo "--- _start_secret_monitor stub integration (no double-escaping & exit codes) ---"
 
 > "$LOG_FILE"
 echo "0" > "$SEQ_FILE"
 
-# Create a stub script that mimics fanotify-watcher output
 STUB_BIN="$TMPDIR/fanotify-watcher"
 cat > "$STUB_BIN" <<'STUBEOF'
 #!/bin/sh
 echo '{"path":"/workspace/.env","pid":10}'
 echo '{"path":"/workspace/src/app.js","pid":11}'
-echo '{"path":"/workspace/secrets/db.key","pid":12}'
+echo '{"path":"/workspace/secrets/a\"b.key","pid":12}'
+exit 0
 STUBEOF
 chmod +x "$STUB_BIN"
 
-# Pipe the stub through the same logic
-"$STUB_BIN" | while IFS= read -r line; do
-  _process_fanotify_line "$line"
-done
+FANOTIFY_WATCHER_BIN="$STUB_BIN" _start_secret_monitor
 
 result="$(cat "$LOG_FILE")"
-# Should have events for .env and secrets/db.key, but not src/app.js
 event_count=$(wc -l < "$LOG_FILE")
-assert_eq "stub produces 2 events (watched only)" "2" "$event_count"
+assert_eq "clean exit 0 produces 2 events (no sys_admin_unavailable)" "2" "$event_count"
 assert_contains "stub captures .env" '"/workspace/.env"' "$result"
-assert_contains "stub captures secrets/*.key" '"/workspace/secrets/db.key"' "$result"
+assert_contains "stub preserves single JSON escape for quotes" '"/workspace/secrets/a\"b.key"' "$result"
+assert_not_contains "stub does not double-escape quotes" '\\\"' "$result"
 assert_not_contains "stub skips non-watched path" '"/workspace/src/app.js"' "$result"
+assert_not_contains "clean exit 0 does not emit sys_admin_unavailable" 'sys_admin_unavailable' "$result"
+
+# --- Test: SIGTERM (143) does not emit sys_admin_unavailable ---
+
+> "$LOG_FILE"
+echo "0" > "$SEQ_FILE"
+cat > "$STUB_BIN" <<'STUBEOF'
+#!/bin/sh
+exit 143
+STUBEOF
+chmod +x "$STUB_BIN"
+
+FANOTIFY_WATCHER_BIN="$STUB_BIN" _start_secret_monitor
+line_count=$(wc -l < "$LOG_FILE")
+assert_eq "exit 143 (SIGTERM) does not emit sys_admin_unavailable" "0" "$line_count"
+
+# --- Test: EPERM (exit 1) emits sys_admin_unavailable ---
+
+> "$LOG_FILE"
+echo "0" > "$SEQ_FILE"
+cat > "$STUB_BIN" <<'STUBEOF'
+#!/bin/sh
+exit 1
+STUBEOF
+chmod +x "$STUB_BIN"
+
+FANOTIFY_WATCHER_BIN="$STUB_BIN" _start_secret_monitor
+result="$(cat "$LOG_FILE")"
+assert_contains "non-zero exit 1 emits sys_admin_unavailable" '"reason":"sys_admin_unavailable"' "$result"
+
+# --- Test: fanotify-watcher.c security & cross-mount fixes ---
+
+echo ""
+echo "--- fanotify-watcher.c checks ---"
+
+C_SRC="$(cat "$SCRIPT_DIR/runtime/fanotify-watcher.c")"
+assert_contains "fanotify-watcher uses FAN_MARK_FILESYSTEM" "FAN_MARK_FILESYSTEM" "$C_SRC"
+assert_not_contains "fanotify-watcher no longer uses FAN_MARK_MOUNT" "FAN_MARK_MOUNT" "$C_SRC"
+assert_contains "fanotify-watcher filters path prefixes in C" "path_is_watched_prefix" "$C_SRC"
+assert_contains "fanotify-watcher aligns event buffer" "__alignof__(struct fanotify_event_metadata)" "$C_SRC"
+assert_contains "fanotify-watcher uses sigaction without SA_RESTART" "sigaction(SIGTERM" "$C_SRC"
+assert_contains "fanotify-watcher sets sa_flags = 0" "sa.sa_flags = 0" "$C_SRC"
+
+if command -v gcc >/dev/null 2>&1; then
+  compile_rc=0
+  gcc -Wall -Wextra -Werror -O2 -o "$TMPDIR/test-fanotify-watcher" "$SCRIPT_DIR/runtime/fanotify-watcher.c" || compile_rc=$?
+  assert_eq "fanotify-watcher.c compiles cleanly with -Wall -Wextra -Werror" "0" "$compile_rc"
+fi
 
 # --- Cleanup ---
 

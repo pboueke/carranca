@@ -16,9 +16,9 @@ STRACE_EVENT_SOURCE="${STRACE_EVENT_SOURCE:-strace}"
 strace_line_to_event() {
   local line="$1"
 
-  # Skip lines that don't contain execve
+  # Skip lines that don't contain execve or execveat
   case "$line" in
-    *execve\(*) ;;
+    *execve\(*|*execveat\(*) ;;
     *) return ;;
   esac
 
@@ -30,14 +30,25 @@ strace_line_to_event() {
       ;;
   esac
 
-  # Extract binary path: first argument to execve("...")
-  local binary
-  binary="$(printf '%s' "$line" | sed -n 's/.*execve("\([^"]*\)".*/\1/p')"
+  # Extract binary path: first argument to execve("...") or second to execveat(dirfd, "...")
+  local binary=""
+  case "$line" in
+    *execveat\(*)
+      binary="$(printf '%s' "$line" | sed -n -E 's/.*execveat\([^,]*,[[:space:]]*"([^"]*)".*/\1/p')"
+      ;;
+    *execve\(*)
+      binary="$(printf '%s' "$line" | sed -n -E 's/.*execve\("([^"]*)".*/\1/p')"
+      ;;
+  esac
   [ -z "$binary" ] && return
 
   # Extract argv: the bracket list ["arg0", "arg1", ...]
-  local argv_str
-  argv_str="$(printf '%s' "$line" | sed -n 's/.*execve([^,]*, \(\[[^]]*\]\).*/\1/p')"
+  # Match from ", [" up to "], 0x" or "], /* " (envp) so "]" inside quoted args doesn't truncate.
+  local argv_str=""
+  argv_str="$(printf '%s' "$line" | sed -n -E 's/.*, (\[.*\]), (0x|\/\* |\[\/\* ).*/\1/p')"
+  if [ -z "$argv_str" ]; then
+    argv_str="$(printf '%s' "$line" | sed -n -E 's/.*, (\[.*\]).*/\1/p')"
+  fi
   [ -z "$argv_str" ] && argv_str="[]"
 
   # JSON-escape untrusted values before interpolation
@@ -55,7 +66,11 @@ strace_line_to_event() {
   local event="{\"type\":\"execve_event\",\"source\":\"$(json_escape "$STRACE_EVENT_SOURCE")\",\"ts\":\"$(timestamp)\",\"session_id\":\"$(json_escape "$SESSION_ID")\",\"pid\":$pid,\"binary\":\"$binary\",\"argv\":\"$argv_str\"$token_field}"
 
   if [ "${STRACE_WRITE_FIFO:-}" = "true" ] && [ -p "${FIFO_PATH:-}" ]; then
-    printf '%s\n' "$event" > "$FIFO_PATH"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout "${FIFO_WRITE_TIMEOUT:-5}" bash -c 'printf "%s\n" "$1" > "$2"' _ "$event" "$FIFO_PATH" 2>/dev/null
+    else
+      printf '%s\n' "$event" > "$FIFO_PATH" 2>/dev/null
+    fi
   else
     write_log "$event"
   fi

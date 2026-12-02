@@ -142,6 +142,28 @@ integrity_summary="$(carranca_session_print_summary "$LOG_DIR/66666666.jsonl")"
 assert_contains "summary prints integrity events" "Integrity events: 2" "$integrity_summary"
 assert_contains "summary prints invalid events" "Invalid events: 1" "$integrity_summary"
 
+# Test: ISDIR and MOVED_TO/MOVED_FROM normalization
+cat > "$LOG_DIR/77777777.jsonl" <<'EOF'
+{"type":"session_event","source":"carranca","event":"start","ts":"2026-03-22T00:01:00Z","session_id":"77777777"}
+{"type":"file_event","event":"CREATE,ISDIR","ts":"2026-03-22T00:01:01Z","session_id":"77777777","path":"/workspace/newdir"}
+{"type":"file_event","event":"MOVED_TO","ts":"2026-03-22T00:01:02Z","session_id":"77777777","path":"/workspace/renamed.txt"}
+{"type":"file_event","event":"MOVED_TO,ISDIR","ts":"2026-03-22T00:01:03Z","session_id":"77777777","path":"/workspace/moveddir"}
+{"type":"file_event","event":"MODIFY,ISDIR","ts":"2026-03-22T00:01:04Z","session_id":"77777777","path":"/workspace/newdir"}
+{"type":"file_event","event":"DELETE,ISDIR","ts":"2026-03-22T00:01:05Z","session_id":"77777777","path":"/workspace/olddir"}
+{"type":"file_event","event":"MOVED_FROM","ts":"2026-03-22T00:01:06Z","session_id":"77777777","path":"/workspace/oldname.txt"}
+{"type":"file_event","event":"MOVED_FROM,ISDIR","ts":"2026-03-22T00:01:07Z","session_id":"77777777","path":"/workspace/oldmoveddir"}
+{"type":"session_event","source":"carranca","event":"logger_stop","ts":"2026-03-22T00:01:08Z","session_id":"77777777"}
+EOF
+
+carranca_session_collect_stats "$LOG_DIR/77777777.jsonl"
+assert_eq "ISDIR/MOVED_TO counted as created" "3" "$CARRANCA_LOG_FILES_CREATED"
+assert_eq "MODIFY,ISDIR counted as modified" "1" "$CARRANCA_LOG_FILES_MODIFIED"
+assert_eq "ISDIR/MOVED_FROM counted as deleted" "3" "$CARRANCA_LOG_FILES_DELETED"
+assert_eq "total file events includes normalized events" "7" "$CARRANCA_LOG_FILE_EVENTS_TOTAL"
+assert_eq "CREATE,ISDIR increments per-path create count" "1" "${CARRANCA_LOG_PATH_CREATE_COUNTS[/workspace/newdir]}"
+assert_eq "MOVED_TO increments per-path create count" "1" "${CARRANCA_LOG_PATH_CREATE_COUNTS[/workspace/renamed.txt]}"
+assert_eq "MOVED_FROM increments per-path delete count" "1" "${CARRANCA_LOG_PATH_DELETE_COUNTS[/workspace/oldname.txt]}"
+
 # Test print_top_paths with limit=0 (show all)
 carranca_session_collect_stats "$LOG_DIR/22222222.jsonl"
 all_paths_output="$(carranca_session_print_top_paths 0)"

@@ -172,15 +172,15 @@ carranca_session_collect_stats() {
           CARRANCA_LOG_PATH_COUNTS["$path"]=$((CARRANCA_LOG_PATH_COUNTS["$path"] + 1))
         fi
         case "$event" in
-          CREATE)
+          CREATE|CREATE,*|MOVED_TO|MOVED_TO,*)
             CARRANCA_LOG_FILES_CREATED=$((CARRANCA_LOG_FILES_CREATED + 1))
             [ -n "$path" ] && CARRANCA_LOG_PATH_CREATE_COUNTS["$path"]=$((CARRANCA_LOG_PATH_CREATE_COUNTS["$path"] + 1))
             ;;
-          MODIFY)
+          MODIFY|MODIFY,*)
             CARRANCA_LOG_FILES_MODIFIED=$((CARRANCA_LOG_FILES_MODIFIED + 1))
             [ -n "$path" ] && CARRANCA_LOG_PATH_MODIFY_COUNTS["$path"]=$((CARRANCA_LOG_PATH_MODIFY_COUNTS["$path"] + 1))
             ;;
-          DELETE)
+          DELETE|DELETE,*|MOVED_FROM|MOVED_FROM,*)
             CARRANCA_LOG_FILES_DELETED=$((CARRANCA_LOG_FILES_DELETED + 1))
             [ -n "$path" ] && CARRANCA_LOG_PATH_DELETE_COUNTS["$path"]=$((CARRANCA_LOG_PATH_DELETE_COUNTS["$path"] + 1))
             ;;

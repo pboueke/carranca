@@ -261,5 +261,104 @@ rm -rf "$TMPDIR"
 RUNNER_SRC="$(cat "$SCRIPT_DIR/tests/run_tests.sh")"
 assert_contains "test runner checks coverage threshold" 'COVERAGE_PCT" -lt 100' "$RUNNER_SRC"
 
+# --- Test runtime/hooks/pre-commit behavior ---
+
+echo ""
+echo "--- runtime/hooks/pre-commit ---"
+
+HOOK_SCRIPT="$SCRIPT_DIR/runtime/hooks/pre-commit"
+HOOK_TMP="$(mktemp -d)"
+REPO_DIR="$HOOK_TMP/repo"
+mkdir -p "$REPO_DIR"
+git -C "$REPO_DIR" init -q
+git -C "$REPO_DIR" config user.email "test@example.com"
+git -C "$REPO_DIR" config user.name "Test"
+
+# Test 1: filenames with quotes & spaces emit valid JSON + comma-space list
+HOOK_FIFO="$HOOK_TMP/fifo1"
+mkfifo "$HOOK_FIFO"
+HOOK_OUT="$HOOK_TMP/out1.jsonl"
+cat "$HOOK_FIFO" > "$HOOK_OUT" &
+CAT_PID=$!
+
+touch "$REPO_DIR/bad\"name.py" "$REPO_DIR/second file.py"
+git -C "$REPO_DIR" add "bad\"name.py" "second file.py"
+
+rc=0
+(
+  cd "$REPO_DIR"
+  FIFO_PATH="$HOOK_FIFO" SESSION_ID="hook-test" POLICY_DOCS_BEFORE_CODE="enforce" bash "$HOOK_SCRIPT" >/dev/null 2>&1
+) || rc=$?
+sleep 0.1
+kill "$CAT_PID" 2>/dev/null || true
+wait "$CAT_PID" 2>/dev/null || true
+
+assert_eq "pre-commit blocks code with quotes/spaces without docs" "1" "$rc"
+EVENT_LINE="$(cat "$HOOK_OUT")"
+assert_contains "pre-commit escapes double quotes in JSON detail" 'bad\"name.py' "$EVENT_LINE"
+assert_contains "pre-commit formats list with comma and space" 'bad\"name.py, second file.py' "$EVENT_LINE"
+if command -v python3 >/dev/null 2>&1; then
+  json_ok=0
+  printf '%s' "$EVENT_LINE" | python3 -m json.tool >/dev/null 2>&1 || json_ok=$?
+  assert_eq "pre-commit emits valid JSON for quoted filename" "0" "$json_ok"
+fi
+
+# Test 2: nested docs path (src/docs/guide.md) satisfies docs_before_code
+git -C "$REPO_DIR" reset -q
+mkdir -p "$REPO_DIR/src/docs"
+touch "$REPO_DIR/src/docs/guide.md"
+git -C "$REPO_DIR" add "bad\"name.py" "src/docs/guide.md"
+rc=0
+(
+  cd "$REPO_DIR"
+  FIFO_PATH="/nonexistent" POLICY_DOCS_BEFORE_CODE="enforce" bash "$HOOK_SCRIPT" >/dev/null 2>&1
+) || rc=$?
+assert_eq "pre-commit matches nested src/docs/ path" "0" "$rc"
+
+# Test 3: nested test path (src/tests/foo.py) satisfies tests_before_impl
+git -C "$REPO_DIR" reset -q
+mkdir -p "$REPO_DIR/src/tests"
+touch "$REPO_DIR/src/app.py" "$REPO_DIR/src/tests/foo.py"
+git -C "$REPO_DIR" add "src/app.py" "src/tests/foo.py"
+rc=0
+(
+  cd "$REPO_DIR"
+  FIFO_PATH="/nonexistent" POLICY_TESTS_BEFORE_IMPL="enforce" bash "$HOOK_SCRIPT" >/dev/null 2>&1
+) || rc=$?
+assert_eq "pre-commit matches nested src/tests/ path" "0" "$rc"
+
+# Test 4: nested src/test_foo.py satisfies tests_before_impl
+git -C "$REPO_DIR" reset -q
+touch "$REPO_DIR/src/test_foo.py"
+git -C "$REPO_DIR" add "src/app.py" "src/test_foo.py"
+rc=0
+(
+  cd "$REPO_DIR"
+  FIFO_PATH="/nonexistent" POLICY_TESTS_BEFORE_IMPL="enforce" bash "$HOOK_SCRIPT" >/dev/null 2>&1
+) || rc=$?
+assert_eq "pre-commit matches nested src/test_foo.py path" "0" "$rc"
+
+# Test 5: tests_before_impl blocks multiple impl files with comma-space formatting
+git -C "$REPO_DIR" reset -q
+touch "$REPO_DIR/src/impl_a.py" "$REPO_DIR/src/impl_b.py"
+git -C "$REPO_DIR" add "src/impl_a.py" "src/impl_b.py"
+HOOK_FIFO2="$HOOK_TMP/fifo2"
+mkfifo "$HOOK_FIFO2"
+HOOK_OUT2="$HOOK_TMP/out2.jsonl"
+cat "$HOOK_FIFO2" > "$HOOK_OUT2" &
+CAT_PID2=$!
+rc=0
+(
+  cd "$REPO_DIR"
+  FIFO_PATH="$HOOK_FIFO2" SESSION_ID="hook-test" POLICY_TESTS_BEFORE_IMPL="enforce" bash "$HOOK_SCRIPT" >/dev/null 2>&1
+) || rc=$?
+sleep 0.1
+kill "$CAT_PID2" 2>/dev/null || true
+wait "$CAT_PID2" 2>/dev/null || true
+assert_eq "pre-commit blocks impl files without tests" "1" "$rc"
+assert_contains "tests_before_impl uses comma-space formatting" 'src/impl_a.py, src/impl_b.py' "$(cat "$HOOK_OUT2")"
+
+rm -rf "$HOOK_TMP"
+
 echo ""
 print_results

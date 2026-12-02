@@ -148,17 +148,64 @@ carranca_lifecycle_resolve_agent_id() {
   done
 }
 
+# Host-side enforcement supervisor: monitors logger liveness and wall-clock timeout.
+# Writes marker files in $STATE_DIR and force-removes $AGENT_CONTAINER_NAME on trigger.
+# Runs in a background subshell; exits cleanly on SIGTERM/SIGINT.
+# Globals: STATE_DIR, SESSION_ID, LOGGER_NAME, AGENT_CONTAINER_NAME, MAX_DURATION
+_carranca_host_supervisor() {
+  local start_epoch now elapsed logger_running sleep_pid=""
+  start_epoch="$(date +%s)"
+  trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null || true; wait "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM INT
+
+  while true; do
+    sleep 1 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+
+    # 1. Logger liveness check (fail-closed)
+    if [ -n "${LOGGER_NAME:-}" ]; then
+      logger_running="$(carranca_runtime_call inspect --format '{{.State.Running}}' "$LOGGER_NAME" 2>/dev/null || true)"
+      if [ "$logger_running" != "true" ]; then
+        if [ -n "${STATE_DIR:-}" ] && [ -d "$STATE_DIR" ] && [ -n "${SESSION_ID:-}" ]; then
+          : > "$STATE_DIR/.${SESSION_ID}.host-logger-lost"
+        fi
+        if [ -n "${AGENT_CONTAINER_NAME:-}" ]; then
+          carranca_runtime_rm -f "$AGENT_CONTAINER_NAME" 2>/dev/null || true
+        fi
+        return 0
+      fi
+    fi
+
+    # 2. Wall-clock timeout check
+    if [ -n "${MAX_DURATION:-}" ] && [ "$MAX_DURATION" -gt 0 ] 2>/dev/null; then
+      now="$(date +%s)"
+      elapsed=$((now - start_epoch))
+      if [ "$elapsed" -ge "$MAX_DURATION" ]; then
+        if [ -n "${STATE_DIR:-}" ] && [ -d "$STATE_DIR" ] && [ -n "${SESSION_ID:-}" ]; then
+          : > "$STATE_DIR/.${SESSION_ID}.host-timeout"
+        fi
+        if [ -n "${AGENT_CONTAINER_NAME:-}" ]; then
+          carranca_runtime_rm -f "$AGENT_CONTAINER_NAME" 2>/dev/null || true
+        fi
+        return 0
+      fi
+    fi
+  done
+}
+
 # Run the agent container interactively. Sets AGENT_EXIT_CODE.
 # Globals: AGENT_CONTAINER_NAME, AGENT_IDENTITY_FLAGS_ARR, PID_NS_FLAGS_ARR,
-#          FIFO_VOLUME, WORKSPACE, CARRANCA_EMPTY_DIR, AGENT_HOME,
-#          CACHE_FLAGS_ARR, CUSTOM_VOLUME_FLAGS_ARR, SKILL_MOUNT_FLAGS_ARR,
-#          EXTRA_GROUP_FLAGS_ARR, SECCOMP_FLAGS_ARR, APPARMOR_FLAGS_ARR,
-#          CAP_DROP_FLAGS_ARR, CAP_ADD_FLAGS_ARR, AGENT_COMMAND, SESSION_ID,
-#          NETWORK_FLAGS_ARR, RESOURCE_LIMIT_FLAGS_ARR, READ_ONLY_FLAGS_ARR,
-#          FILESYSTEM_RO_FLAGS_ARR, POLICY_HOOKS_FLAGS_ARR, POLICY_HOOKS_ENV_ARR,
-#          NETWORK_POLICY_FLAGS_ARR, NETWORK_POLICY_ENV_ARR,
-#          NETWORK_POLICY_ENTRYPOINT_ARR, EXTRA_FLAGS_ARR, AGENT_ENV_FLAGS_ARR,
-#          AGENT_IMAGE
+#          FIFO_VOLUME, WORKSPACE, CARRANCA_EMPTY_DIR, CARRANCA_CONFIG_FILE,
+#          AGENT_HOME, CACHE_FLAGS_ARR, CUSTOM_VOLUME_FLAGS_ARR,
+#          SKILL_MOUNT_FLAGS_ARR, EXTRA_GROUP_FLAGS_ARR, SECCOMP_FLAGS_ARR,
+#          APPARMOR_FLAGS_ARR, CAP_DROP_FLAGS_ARR, CAP_ADD_FLAGS_ARR,
+#          AGENT_COMMAND, SESSION_ID, NETWORK_FLAGS_ARR,
+#          RESOURCE_LIMIT_FLAGS_ARR, READ_ONLY_FLAGS_ARR,
+#          FILESYSTEM_RO_FLAGS_ARR, POLICY_HOOKS_FLAGS_ARR,
+#          POLICY_HOOKS_ENV_ARR, NETWORK_POLICY_FLAGS_ARR,
+#          NETWORK_POLICY_ENV_ARR, NETWORK_POLICY_ENTRYPOINT_ARR,
+#          EXTRA_FLAGS_ARR, AGENT_ENV_FLAGS_ARR, AGENT_IMAGE
 carranca_lifecycle_run_agent() {
   local -a tty_flags=(-i)
   if [ -t 0 ]; then
@@ -171,6 +218,37 @@ carranca_lifecycle_run_agent() {
     effective_identity_flags=(${AGENT_IDENTITY_FLAGS_ARR[@]+"${AGENT_IDENTITY_FLAGS_ARR[@]}"})
   fi
 
+  local -a extra_config_overlay_flags=()
+  if [ -n "${CARRANCA_CONFIG_FILE:-}" ] && [ -n "${WORKSPACE:-}" ]; then
+    local ws_real cfg_candidate cfg_real rel_config
+    ws_real="$(realpath -P "$WORKSPACE" 2>/dev/null || printf '%s' "$WORKSPACE")"
+    case "$CARRANCA_CONFIG_FILE" in
+      /*) cfg_candidate="$CARRANCA_CONFIG_FILE" ;;
+      *)
+        if [ -e "$ws_real/$CARRANCA_CONFIG_FILE" ]; then
+          cfg_candidate="$ws_real/$CARRANCA_CONFIG_FILE"
+        else
+          cfg_candidate="$CARRANCA_CONFIG_FILE"
+        fi
+        ;;
+    esac
+    if [ -f "$cfg_candidate" ]; then
+      cfg_real="$(realpath -P "$cfg_candidate" 2>/dev/null || true)"
+      case "$cfg_real" in
+        "$ws_real"/*)
+          rel_config="${cfg_real#"$ws_real"/}"
+          if [ -n "$rel_config" ] && [ "$rel_config" != ".carranca.yml" ]; then
+            extra_config_overlay_flags=(-v "/dev/null:/workspace/$rel_config:ro")
+          fi
+          ;;
+      esac
+    fi
+  fi
+
+  local sup_pid=""
+  _carranca_host_supervisor &
+  sup_pid=$!
+
   AGENT_EXIT_CODE=0
   carranca_runtime_run "${tty_flags[@]}" --rm \
     --name "$AGENT_CONTAINER_NAME" \
@@ -180,6 +258,7 @@ carranca_lifecycle_run_agent() {
     -v "$WORKSPACE:/workspace:rw" \
     -v "$CARRANCA_EMPTY_DIR:/workspace/.carranca:ro" \
     -v /dev/null:/workspace/.carranca.yml:ro \
+    ${extra_config_overlay_flags[@]+"${extra_config_overlay_flags[@]}"} \
     -e "HOME=$AGENT_HOME" \
     -e "USER=carranca" \
     ${CACHE_FLAGS_ARR[@]+"${CACHE_FLAGS_ARR[@]}"} \
@@ -204,23 +283,36 @@ carranca_lifecycle_run_agent() {
     ${AGENT_ENV_FLAGS_ARR[@]+"${AGENT_ENV_FLAGS_ARR[@]}"} \
     ${EXTRA_FLAGS_ARR[@]+"${EXTRA_FLAGS_ARR[@]}"} \
     "$AGENT_IMAGE" || AGENT_EXIT_CODE=$?
+
+  kill "$sup_pid" 2>/dev/null || true
+  wait "$sup_pid" 2>/dev/null || true
 }
 
 # Post-agent checks: detect logger loss (exit 71) and timeout (exit 124).
 # Reads and may override AGENT_EXIT_CODE.
 # Globals: AGENT_EXIT_CODE, LOGGER_NAME, SESSION_ID, STATE_DIR
 carranca_lifecycle_post_agent() {
+  local host_timeout="false"
+  local host_logger_lost="false"
+  if [ -n "${STATE_DIR:-}" ] && [ -n "${SESSION_ID:-}" ]; then
+    local host_timeout_marker="$STATE_DIR/.${SESSION_ID}.host-timeout"
+    local host_logger_lost_marker="$STATE_DIR/.${SESSION_ID}.host-logger-lost"
+    [ -f "$host_timeout_marker" ] && host_timeout="true"
+    [ -f "$host_logger_lost_marker" ] && host_logger_lost="true"
+    rm -f "$host_timeout_marker" "$host_logger_lost_marker"
+  fi
+
   # Detect logger loss
   local logger_running
   logger_running="$(carranca_runtime_call inspect --format '{{.State.Running}}' "$LOGGER_NAME" 2>/dev/null || true)"
-  if [ "$logger_running" != "true" ]; then
+  if [ "$host_logger_lost" = "true" ] || [ "$logger_running" != "true" ]; then
     carranca_log error "Logger lost during session — fail closed (audit trail interrupted)"
     AGENT_EXIT_CODE=71  # EX_OSERR — audit trail lost
   fi
 
   if carranca_session_is_active "$SESSION_ID"; then
     carranca_log info "Stopping session..."
-    carranca_session_stop "$SESSION_ID"
+    carranca_session_stop "$SESSION_ID" "$STATE_DIR"
   fi
   # Prevent duplicate cleanup from trap handlers
   SESSION_CLEANED_UP=1
@@ -228,10 +320,12 @@ carranca_lifecycle_post_agent() {
   # Give the logger time to flush remaining FIFO events
   sleep 1
 
-  # Detect timeout
+  # Detect timeout (host marker or carranca-sourced policy_event only)
   local log_file="$STATE_DIR/$SESSION_ID.jsonl"
-  if [ "$AGENT_EXIT_CODE" != "71" ] && [ -f "$log_file" ]; then
-    if grep -q '"policy":"max_duration".*"action":"timeout"' "$log_file" 2>/dev/null; then
+  if [ "$AGENT_EXIT_CODE" != "71" ]; then
+    if [ "$host_timeout" = "true" ]; then
+      AGENT_EXIT_CODE=124
+    elif [ -f "$log_file" ] && grep -q '"source":"carranca".*"policy":"max_duration".*"action":"timeout"' "$log_file" 2>/dev/null; then
       AGENT_EXIT_CODE=124
     fi
   fi
