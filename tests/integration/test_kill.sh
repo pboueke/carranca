@@ -34,22 +34,24 @@ RUN1_PID=$!
 bash "$CARRANCA_HOME/cli/run.sh" >"$TMPDIR/run2.out" 2>&1 &
 RUN2_PID=$!
 
-SESSION_IDS=""
-for _ in $(seq 1 60); do
-  SESSION_IDS="$("$RUNTIME" ps --format '{{.Names}}' | sed -n 's/^carranca-\([0-9a-f][0-9a-f]*\)-logger$/\1/p' | sort -u)"
-  if [ "$(printf '%s\n' "$SESSION_IDS" | sed '/^$/d' | wc -l | tr -d '[:space:]')" = "2" ]; then
-    break
+FIRST_SESSION=""
+SECOND_SESSION=""
+for _ in $(seq 1 120); do
+  if [ -z "$FIRST_SESSION" ]; then
+    FIRST_SESSION="$(grep -oE 'Starting carranca session [0-9a-f]+' "$TMPDIR/run1.out" 2>/dev/null | awk '{print $NF}' | head -1 || true)"
   fi
-  sleep 0.5
-done
-
-FIRST_SESSION="$(printf '%s\n' "$SESSION_IDS" | sed -n '1p')"
-SECOND_SESSION="$(printf '%s\n' "$SESSION_IDS" | sed -n '2p')"
-
-# Wait for both agent containers to be running (not just loggers)
-for _ in $(seq 1 30); do
-  AGENT_COUNT="$("$RUNTIME" ps --format '{{.Names}}' | grep -c 'carranca-.*-agent' || true)"
-  [ "$AGENT_COUNT" = "2" ] && break
+  if [ -z "$SECOND_SESSION" ]; then
+    SECOND_SESSION="$(grep -oE 'Starting carranca session [0-9a-f]+' "$TMPDIR/run2.out" 2>/dev/null | awk '{print $NF}' | head -1 || true)"
+  fi
+  if [ -n "$FIRST_SESSION" ] && [ -n "$SECOND_SESSION" ]; then
+    RUNNING="$("$RUNTIME" ps --format '{{.Names}}' 2>/dev/null || true)"
+    if echo "$RUNNING" | grep -qx "carranca-$FIRST_SESSION-agent" && \
+       echo "$RUNNING" | grep -qx "carranca-$SECOND_SESSION-agent" && \
+       echo "$RUNNING" | grep -qx "carranca-$FIRST_SESSION-logger" && \
+       echo "$RUNNING" | grep -qx "carranca-$SECOND_SESSION-logger"; then
+      break
+    fi
+  fi
   sleep 0.5
 done
 

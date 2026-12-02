@@ -83,7 +83,10 @@ carranca_session_stop() {
     [ -z "$container" ] && continue
     case "$container" in
       *-logger) carranca_runtime_stop -t 5 "$container" 2>/dev/null || true ;;
-      *) carranca_runtime_rm -f "$container" 2>/dev/null || true ;;
+      *)
+        carranca_runtime_call kill "$container" 2>/dev/null || true
+        carranca_runtime_rm -f "$container" 2>/dev/null || true
+        ;;
     esac
   done < <(carranca_runtime_ps -a --format '{{.Names}}' 2>/dev/null | grep "^${prefix}-" || true)
 

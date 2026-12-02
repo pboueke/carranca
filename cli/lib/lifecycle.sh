@@ -80,7 +80,8 @@ carranca_lifecycle_start_logger() {
     -e "NETWORK_MODE=${NETWORK_MODE:-full}" \
     -e "NETWORK_POLICY_RULES=${NETWORK_POLICY_RULES:-}" \
     -e "INDEPENDENT_OBSERVER=${INDEPENDENT_OBSERVER:-}" \
-    -e "AGENT_GID=$HOST_GID" \
+    -e "AGENT_GID=${HOST_GID:-}" \
+    -e "HOST_UID=${HOST_UID:-}" \
     ${SECRETMON_CAP_FLAGS_ARR[@]+"${SECRETMON_CAP_FLAGS_ARR[@]}"} \
     ${LOGGER_EXTRA_FLAGS_ARR[@]+"${LOGGER_EXTRA_FLAGS_ARR[@]}"} \
     "$LOGGER_IMAGE" >/dev/null
@@ -171,6 +172,7 @@ _carranca_host_supervisor() {
           : > "$STATE_DIR/.${SESSION_ID}.host-logger-lost"
         fi
         if [ -n "${AGENT_CONTAINER_NAME:-}" ]; then
+          carranca_runtime_call kill "$AGENT_CONTAINER_NAME" 2>/dev/null || true
           carranca_runtime_rm -f "$AGENT_CONTAINER_NAME" 2>/dev/null || true
         fi
         return 0
@@ -186,6 +188,7 @@ _carranca_host_supervisor() {
           : > "$STATE_DIR/.${SESSION_ID}.host-timeout"
         fi
         if [ -n "${AGENT_CONTAINER_NAME:-}" ]; then
+          carranca_runtime_call kill "$AGENT_CONTAINER_NAME" 2>/dev/null || true
           carranca_runtime_rm -f "$AGENT_CONTAINER_NAME" 2>/dev/null || true
         fi
         return 0
@@ -248,44 +251,60 @@ carranca_lifecycle_run_agent() {
   local sup_pid=""
   _carranca_host_supervisor &
   sup_pid=$!
+  _CARRANCA_SUP_PID="$sup_pid"
+
+  local -a run_args=(
+    "${tty_flags[@]}" --rm
+    --name "$AGENT_CONTAINER_NAME"
+    ${effective_identity_flags[@]+"${effective_identity_flags[@]}"}
+    ${PID_NS_FLAGS_ARR[@]+"${PID_NS_FLAGS_ARR[@]}"}
+    -v "$FIFO_VOLUME:/fifo"
+    -v "$WORKSPACE:/workspace:rw"
+    -v "$CARRANCA_EMPTY_DIR:/workspace/.carranca:ro"
+    -v /dev/null:/workspace/.carranca.yml:ro
+    ${extra_config_overlay_flags[@]+"${extra_config_overlay_flags[@]}"}
+    -e "HOME=$AGENT_HOME"
+    -e "USER=carranca"
+    ${CACHE_FLAGS_ARR[@]+"${CACHE_FLAGS_ARR[@]}"}
+    ${CUSTOM_VOLUME_FLAGS_ARR[@]+"${CUSTOM_VOLUME_FLAGS_ARR[@]}"}
+    ${SKILL_MOUNT_FLAGS_ARR[@]+"${SKILL_MOUNT_FLAGS_ARR[@]}"}
+    ${EXTRA_GROUP_FLAGS_ARR[@]+"${EXTRA_GROUP_FLAGS_ARR[@]}"}
+    ${SECCOMP_FLAGS_ARR[@]+"${SECCOMP_FLAGS_ARR[@]}"}
+    ${APPARMOR_FLAGS_ARR[@]+"${APPARMOR_FLAGS_ARR[@]}"}
+    ${CAP_DROP_FLAGS_ARR[@]+"${CAP_DROP_FLAGS_ARR[@]}"}
+    ${CAP_ADD_FLAGS_ARR[@]+"${CAP_ADD_FLAGS_ARR[@]}"}
+    -e "AGENT_COMMAND=$AGENT_COMMAND"
+    -e "SESSION_ID=$SESSION_ID"
+    ${NETWORK_FLAGS_ARR[@]+"${NETWORK_FLAGS_ARR[@]}"}
+    ${RESOURCE_LIMIT_FLAGS_ARR[@]+"${RESOURCE_LIMIT_FLAGS_ARR[@]}"}
+    ${READ_ONLY_FLAGS_ARR[@]+"${READ_ONLY_FLAGS_ARR[@]}"}
+    ${FILESYSTEM_RO_FLAGS_ARR[@]+"${FILESYSTEM_RO_FLAGS_ARR[@]}"}
+    ${POLICY_HOOKS_FLAGS_ARR[@]+"${POLICY_HOOKS_FLAGS_ARR[@]}"}
+    ${POLICY_HOOKS_ENV_ARR[@]+"${POLICY_HOOKS_ENV_ARR[@]}"}
+    ${NETWORK_POLICY_FLAGS_ARR[@]+"${NETWORK_POLICY_FLAGS_ARR[@]}"}
+    ${NETWORK_POLICY_ENV_ARR[@]+"${NETWORK_POLICY_ENV_ARR[@]}"}
+    ${NETWORK_POLICY_ENTRYPOINT_ARR[@]+"${NETWORK_POLICY_ENTRYPOINT_ARR[@]}"}
+    ${AGENT_ENV_FLAGS_ARR[@]+"${AGENT_ENV_FLAGS_ARR[@]}"}
+    ${EXTRA_FLAGS_ARR[@]+"${EXTRA_FLAGS_ARR[@]}"}
+    "$AGENT_IMAGE"
+  )
 
   AGENT_EXIT_CODE=0
-  carranca_runtime_run "${tty_flags[@]}" --rm \
-    --name "$AGENT_CONTAINER_NAME" \
-    ${effective_identity_flags[@]+"${effective_identity_flags[@]}"} \
-    ${PID_NS_FLAGS_ARR[@]+"${PID_NS_FLAGS_ARR[@]}"} \
-    -v "$FIFO_VOLUME:/fifo" \
-    -v "$WORKSPACE:/workspace:rw" \
-    -v "$CARRANCA_EMPTY_DIR:/workspace/.carranca:ro" \
-    -v /dev/null:/workspace/.carranca.yml:ro \
-    ${extra_config_overlay_flags[@]+"${extra_config_overlay_flags[@]}"} \
-    -e "HOME=$AGENT_HOME" \
-    -e "USER=carranca" \
-    ${CACHE_FLAGS_ARR[@]+"${CACHE_FLAGS_ARR[@]}"} \
-    ${CUSTOM_VOLUME_FLAGS_ARR[@]+"${CUSTOM_VOLUME_FLAGS_ARR[@]}"} \
-    ${SKILL_MOUNT_FLAGS_ARR[@]+"${SKILL_MOUNT_FLAGS_ARR[@]}"} \
-    ${EXTRA_GROUP_FLAGS_ARR[@]+"${EXTRA_GROUP_FLAGS_ARR[@]}"} \
-    ${SECCOMP_FLAGS_ARR[@]+"${SECCOMP_FLAGS_ARR[@]}"} \
-    ${APPARMOR_FLAGS_ARR[@]+"${APPARMOR_FLAGS_ARR[@]}"} \
-    ${CAP_DROP_FLAGS_ARR[@]+"${CAP_DROP_FLAGS_ARR[@]}"} \
-    ${CAP_ADD_FLAGS_ARR[@]+"${CAP_ADD_FLAGS_ARR[@]}"} \
-    -e "AGENT_COMMAND=$AGENT_COMMAND" \
-    -e "SESSION_ID=$SESSION_ID" \
-    ${NETWORK_FLAGS_ARR[@]+"${NETWORK_FLAGS_ARR[@]}"} \
-    ${RESOURCE_LIMIT_FLAGS_ARR[@]+"${RESOURCE_LIMIT_FLAGS_ARR[@]}"} \
-    ${READ_ONLY_FLAGS_ARR[@]+"${READ_ONLY_FLAGS_ARR[@]}"} \
-    ${FILESYSTEM_RO_FLAGS_ARR[@]+"${FILESYSTEM_RO_FLAGS_ARR[@]}"} \
-    ${POLICY_HOOKS_FLAGS_ARR[@]+"${POLICY_HOOKS_FLAGS_ARR[@]}"} \
-    ${POLICY_HOOKS_ENV_ARR[@]+"${POLICY_HOOKS_ENV_ARR[@]}"} \
-    ${NETWORK_POLICY_FLAGS_ARR[@]+"${NETWORK_POLICY_FLAGS_ARR[@]}"} \
-    ${NETWORK_POLICY_ENV_ARR[@]+"${NETWORK_POLICY_ENV_ARR[@]}"} \
-    ${NETWORK_POLICY_ENTRYPOINT_ARR[@]+"${NETWORK_POLICY_ENTRYPOINT_ARR[@]}"} \
-    ${AGENT_ENV_FLAGS_ARR[@]+"${AGENT_ENV_FLAGS_ARR[@]}"} \
-    ${EXTRA_FLAGS_ARR[@]+"${EXTRA_FLAGS_ARR[@]}"} \
-    "$AGENT_IMAGE" || AGENT_EXIT_CODE=$?
+  if [ -t 0 ]; then
+    carranca_runtime_run "${run_args[@]}" || AGENT_EXIT_CODE=$?
+  else
+    # Run in background with preserved stdin so SIGTERM/SIGINT interrupts wait
+    # immediately and runs the session cleanup trap in headless/CI mode.
+    exec 7<&0
+    carranca_runtime_run "${run_args[@]}" <&7 &
+    local agent_run_pid=$!
+    exec 7<&-
+    wait "$agent_run_pid" || AGENT_EXIT_CODE=$?
+  fi
 
   kill "$sup_pid" 2>/dev/null || true
   wait "$sup_pid" 2>/dev/null || true
+  _CARRANCA_SUP_PID=""
 }
 
 # Post-agent checks: detect logger loss (exit 71) and timeout (exit 124).

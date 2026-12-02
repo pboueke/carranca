@@ -59,6 +59,7 @@ run_suite_parallel() {
   local jobs="$3"
   local tmpdir test_file count slot rc output
   local -a files=()
+  local -a serial_files=()
   local -a pids=()
 
   echo ""
@@ -66,10 +67,15 @@ run_suite_parallel() {
 
   for test_file in "$dir"/test_*.sh; do
     [ -f "$test_file" ] || continue
-    files+=("$test_file")
+    # test_kill.sh runs global `carranca kill` and must not race with parallel tests
+    if [ "$(basename "$test_file")" = "test_kill.sh" ]; then
+      serial_files+=("$test_file")
+    else
+      files+=("$test_file")
+    fi
   done
 
-  [ "${#files[@]}" -gt 0 ] || return 0
+  [ "${#files[@]}" -gt 0 ] || [ "${#serial_files[@]}" -gt 0 ] || return 0
 
   tmpdir="$(mktemp -d)"
 
@@ -93,14 +99,23 @@ run_suite_parallel() {
     wait "$pid"
   done
 
-  for slot in $(seq 0 $((count - 1))); do
-    echo ""
-    output="$(cat "$tmpdir/$slot.out")"
-    rc="$(cat "$tmpdir/$slot.rc")"
-    _record_suite_output "$output" "$rc"
-  done
+  if [ "$count" -gt 0 ]; then
+    for slot in $(seq 0 $((count - 1))); do
+      echo ""
+      output="$(cat "$tmpdir/$slot.out")"
+      rc="$(cat "$tmpdir/$slot.rc")"
+      _record_suite_output "$output" "$rc"
+    done
+  fi
 
   rm -rf "$tmpdir"
+
+  for test_file in ${serial_files[@]+"${serial_files[@]}"}; do
+    echo ""
+    output="$(bash "$test_file" 2>&1)"
+    rc=$?
+    _record_suite_output "$output" "$rc"
+  done
 }
 
 run_suite() {

@@ -164,6 +164,9 @@ path_is_watched() {
 generate_hmac_key() {
   HMAC_KEY="$(openssl rand -hex 32)"
   printf '%s\n' "$HMAC_KEY" > "$HMAC_KEY_FILE"
+  if [ -n "${HOST_UID:-}" ] && [ -n "${AGENT_GID:-}" ]; then
+    chown "$HOST_UID:$AGENT_GID" "$HMAC_KEY_FILE" 2>/dev/null || true
+  fi
   chmod 0600 "$HMAC_KEY_FILE"
 }
 
@@ -325,6 +328,9 @@ fi
 # Create log file and try to make it append-only
 touch "$LOG_FILE"
 touch "$CHECKSUM_FILE"
+if [ -n "${HOST_UID:-}" ] && [ -n "${AGENT_GID:-}" ]; then
+  chown "$HOST_UID:$AGENT_GID" "$LOG_FILE" "$CHECKSUM_FILE" 2>/dev/null || true
+fi
 if chattr +a "$LOG_FILE" 2>/dev/null; then
   APPEND_ONLY=true
 else

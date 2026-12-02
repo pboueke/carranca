@@ -535,6 +535,9 @@ _cleanup() {
     return
   fi
   SESSION_CLEANED_UP=1
+  if [ -n "${_CARRANCA_SUP_PID:-}" ]; then
+    kill "$_CARRANCA_SUP_PID" 2>/dev/null || true
+  fi
   carranca_log info "Stopping session..."
   carranca_session_stop "$SESSION_ID" "$STATE_DIR"
   if declare -F carranca_workspace_cleanup >/dev/null 2>&1; then

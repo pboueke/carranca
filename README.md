@@ -6,7 +6,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/version-0.18.0-blue" alt="version: 0.18.0" />
-    <img src="https://img.shields.io/badge/tests-982%2F982_passed-brightgreen" alt="tests: 982/982 passed" />
+    <img src="https://img.shields.io/badge/tests-1329%2F1329_passed-brightgreen" alt="tests: 1329/1329 passed" />
     <img src="https://img.shields.io/badge/license-MIT-green" alt="license: MIT" />
   </p>
 
