@@ -135,6 +135,14 @@ carranca_session_render_timeline() {
         p_detail="$(carranca_json_get_string "$line" "detail")"
         detail="[$policy] $action: $p_detail"
         ;;
+      integrity_event)
+        glyph=" !"
+        reason="$(carranca_json_get_string "$line" "reason")"
+        local i_detail
+        i_detail="$(carranca_json_get_string "$line" "detail")"
+        detail="integrity: $reason"
+        [ -n "$i_detail" ] && detail="$detail ($i_detail)"
+        ;;
       invalid_event)
         glyph="??"
         detail="invalid event"

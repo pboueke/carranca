@@ -33,9 +33,19 @@ CHECKSUM_FILE="/state/${SESSION_ID}.checksums"
 PREV_CHECKSUM_FILE="/tmp/carranca-prev-checksum"
 CARRANCA_TMPDIR="${CARRANCA_TMPDIR:-/state}"
 
+RESOURCE_INTERVAL="${RESOURCE_INTERVAL:-10}"
+RESOURCE_MEMORY_LIMIT="${RESOURCE_MEMORY_LIMIT:-}"
+MAX_DURATION="${MAX_DURATION:-0}"
+ENFORCE_WATCHED_PATHS="${ENFORCE_WATCHED_PATHS:-}"
+ENFORCED_PATHS="${ENFORCED_PATHS:-}"
+DEGRADED_GLOBS="${DEGRADED_GLOBS:-}"
+NETWORK_MODE="${NETWORK_MODE:-full}"
+NETWORK_POLICY_RULES="${NETWORK_POLICY_RULES:-}"
+AGENT_CONTAINER_NAME="${AGENT_CONTAINER_NAME:-}"
+
 # FIFO forgery detection state (Phase 5.2)
 SESSION_START_TS=""
-PREV_FIFO_TS=""
+PREV_FIFO_TS_FILE="${PREV_FIFO_TS_FILE:-/tmp/carranca-prev-fifo-ts}"
 
 # Observer token for authenticating observer-sourced FIFO events (Phase 5.1).
 # Written to /state/ (accessible to logger and observer, not agent).
@@ -61,9 +71,9 @@ _ts_to_epoch() {
 # The logger is the sole authority on these fields — FIFO events must not contain them.
 _strip_fifo_injected_fields() {
   local line="$1"
-  # Remove "seq":N and "hmac":"..." fields (with optional leading comma)
-  line="$(printf '%s' "$line" | sed 's/,"seq":[0-9]*//g; s/"seq":[0-9]*,\?//g')"
-  line="$(printf '%s' "$line" | sed 's/,"hmac":"[^"]*"//g; s/"hmac":"[^"]*",\?//g')"
+  # Remove "seq":N and "hmac":"..." fields (with optional whitespace and leading comma)
+  line="$(printf '%s' "$line" | sed -E 's/,[[:space:]]*"seq"[[:space:]]*:[[:space:]]*[0-9]+//g; s/"seq"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,?[[:space:]]*//g')"
+  line="$(printf '%s' "$line" | sed -E 's/,[[:space:]]*"hmac"[[:space:]]*:[[:space:]]*"[^"]*"//g; s/"hmac"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,?[[:space:]]*//g')"
   printf '%s' "$line"
 }
 
@@ -157,7 +167,7 @@ generate_hmac_key() {
 # Compute HMAC-SHA256 of a message using the session key.
 compute_hmac() {
   local message="$1"
-  printf '%s' "$message" | openssl dgst -sha256 -macopt "hexkey:$HMAC_KEY" -hex 2>/dev/null | awk '{print $NF}'
+  printf '%s' "$message" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$HMAC_KEY" -hex 2>/dev/null | awk '{print $NF}'
 }
 
 # Write SHA-256 checksum of a log line to parallel checksum file.
@@ -225,32 +235,41 @@ _validate_fifo_event() {
           issues="${issues:+$issues,}timestamp_future"
         fi
         # Regression > 30s from previous event
-        if [ -n "$PREV_FIFO_TS" ]; then
+        local prev_fifo_ts
+        prev_fifo_ts="$(cat "$PREV_FIFO_TS_FILE" 2>/dev/null || true)"
+        if [ -n "$prev_fifo_ts" ]; then
           local prev_epoch
-          prev_epoch="$(_ts_to_epoch "$PREV_FIFO_TS")"
+          prev_epoch="$(_ts_to_epoch "$prev_fifo_ts")"
           if [ "$prev_epoch" -gt 0 ] 2>/dev/null && [ "$((prev_epoch - event_epoch))" -gt 30 ] 2>/dev/null; then
             issues="${issues:+$issues,}timestamp_regression"
           fi
         fi
-        PREV_FIFO_TS="$event_ts"
+        printf '%s' "$event_ts" > "$PREV_FIFO_TS_FILE"
       fi
     fi
   fi
 
   # 3. Seq/HMAC injection: FIFO events must not contain these fields
   local has_seq has_hmac
-  has_seq="$(printf '%s' "$line" | grep -o '"seq"' | head -1 || true)"
-  has_hmac="$(printf '%s' "$line" | grep -o '"hmac"' | head -1 || true)"
+  has_seq="$(printf '%s' "$line" | grep -oE '"seq"[[:space:]]*:' | head -1 || true)"
+  has_hmac="$(printf '%s' "$line" | grep -oE '"hmac"[[:space:]]*:' | head -1 || true)"
   if [ -n "$has_seq" ] || [ -n "$has_hmac" ]; then
     issues="${issues:+$issues,}seq_injection_attempt"
     line="$(_strip_fifo_injected_fields "$line")"
   fi
 
-  # 4. Source impersonation: FIFO events should only come from shell-wrapper
+  # 4. Source impersonation: allowlist FIFO sources
   local source
-  source="$(printf '%s' "$line" | grep -o '"source":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
+  source="$(printf '%s' "$line" | grep -oE '"source"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/^"source"[[:space:]]*:[[:space:]]*"([^"]*)"$/\1/' || true)"
   case "$source" in
-    shell-wrapper|"") ;; # expected FIFO sources
+    shell-wrapper|pre-commit-hook|network-setup) ;; # expected FIFO sources
+    "")
+      # Empty source is already caught by missing_required_fields when "source" is absent;
+      # flag impersonation if "source" key was present with an empty/non-string value.
+      if [ -n "$has_source" ]; then
+        issues="${issues:+$issues,}source_impersonation"
+      fi
+      ;;
     observer)
       # Observer must present a valid token to authenticate its events.
       # The token lives on /state/ which the agent cannot access.
@@ -258,22 +277,24 @@ _validate_fifo_event() {
         issues="${issues:+$issues,}source_impersonation"
       else
         local event_token
-        event_token="$(printf '%s' "$line" | grep -o '"_observer_token":"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
+        event_token="$(printf '%s' "$line" | grep -oE '"_observer_token"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/^"_observer_token"[[:space:]]*:[[:space:]]*"([^"]*)"$/\1/' || true)"
         if ! _constant_time_compare "$event_token" "$OBSERVER_TOKEN"; then
           issues="${issues:+$issues,}observer_token_invalid"
         fi
         # Strip the token field before logging (internal-only)
-        line="$(printf '%s' "$line" | sed 's/,"_observer_token":"[^"]*"//g; s/"_observer_token":"[^"]*",\?//g')"
+        line="$(printf '%s' "$line" | sed -E 's/,[[:space:]]*"_observer_token"[[:space:]]*:[[:space:]]*"[^"]*"//g; s/"_observer_token"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,?[[:space:]]*//g')"
       fi
       ;;
-    strace|inotifywait|fswatch|carranca|fanotify)
+    *)
       issues="${issues:+$issues,}source_impersonation"
       ;;
   esac
 
   # Emit integrity_event for any issues found
   if [ -n "$issues" ]; then
-    local integrity_event="{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"$issues\",\"raw_source\":\"${source:-unknown}\"}"
+    local escaped_source
+    escaped_source="$(json_escape "${source:-unknown}")"
+    local integrity_event="{\"type\":\"integrity_event\",\"source\":\"carranca\",\"ts\":\"$(timestamp)\",\"session_id\":\"$SESSION_ID\",\"reason\":\"$issues\",\"raw_source\":\"$escaped_source\"}"
     write_log "$integrity_event"
   fi
 
@@ -287,6 +308,7 @@ _validate_fifo_event() {
 echo "0" > "$SEQ_FILE"
 echo "0" > "$PREV_HMAC_FILE"
 : > "$PREV_CHECKSUM_FILE"
+: > "$PREV_FIFO_TS_FILE"
 
 # Create FIFO. If AGENT_GID is set, restrict to 0620 with the agent's group
 # for write access. Otherwise fall back to 0666 so sessions don't break.
@@ -468,16 +490,6 @@ else
 fi
 
 # --- Resource consumption sampler (background, best-effort) ---
-
-RESOURCE_INTERVAL="${RESOURCE_INTERVAL:-10}"
-RESOURCE_MEMORY_LIMIT="${RESOURCE_MEMORY_LIMIT:-}"
-MAX_DURATION="${MAX_DURATION:-0}"
-ENFORCE_WATCHED_PATHS="${ENFORCE_WATCHED_PATHS:-}"
-ENFORCED_PATHS="${ENFORCED_PATHS:-}"
-DEGRADED_GLOBS="${DEGRADED_GLOBS:-}"
-NETWORK_MODE="${NETWORK_MODE:-full}"
-NETWORK_POLICY_RULES="${NETWORK_POLICY_RULES:-}"
-AGENT_CONTAINER_NAME="${AGENT_CONTAINER_NAME:-}"
 
 _find_agent_cgroup() {
   local search_key="$1"
@@ -917,7 +929,7 @@ _cleanup() {
   [ -n "$WATCHER_PID" ] && kill "$WATCHER_PID" 2>/dev/null
   [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null
   [ -n "$SECRETMON_PID" ] && kill "$SECRETMON_PID" 2>/dev/null
-  rm -f "$FIFO_PATH" "$SEQ_LOCK" "$SEQ_FILE"
+  rm -f "$FIFO_PATH" "$SEQ_LOCK" "$SEQ_FILE" "$PREV_FIFO_TS_FILE"
   exit 0
 }
 trap _cleanup SIGTERM SIGINT

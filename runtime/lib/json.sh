@@ -34,9 +34,9 @@ json_escape() {
   # (0x08=\b, 0x09=\t, 0x0a=\n, 0x0c=\f, 0x0d=\r already handled).
   local i char_val hex out=""
   for (( i=0; i<${#result}; i++ )); do
-    char_val="$(printf '%d' "'${result:i:1}" 2>/dev/null || echo 0)"
+    printf -v char_val '%d' "'${result:i:1}" 2>/dev/null || char_val=0
     if (( char_val >= 0 && char_val <= 31 )); then
-      hex="$(printf '%04x' "$char_val")"
+      printf -v hex '%04x' "$char_val"
       out+="\\u${hex}"
     else
       out+="${result:i:1}"
